@@ -8,33 +8,45 @@ use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
-    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, PixelFormat, PrimitiveTopologyClass,
+    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, DepthClipMode, IndexType, PixelFormat, PrimitiveTopologyClass,
     PrimitiveType, RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureUsage,
     TextureSwizzle, TextureSwizzleChannels, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
 };
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, LinkedFunction, LinkedFunctions, RenderPipelineDescriptor, StageSource,
-    TessellationDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
+    TessellationDescriptor, TileRenderPipelineDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime::{
-    BinaryArchive, BinaryArchiveDescriptor, BlitCommandEncoder, FamilyRow, FeatureRow, GpuFamily, RowState, BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
-    ComputePipelineState, Deallocator, DebugMessage, DepthStencilState, Device, DeviceOptions, MessageSeverity, MessageSink, Event, EventRef, Fence, Function, Heap, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr, Library, LoadAction,
-    Origin, PipelineOption, PipelineOptions, PurgeableState, PrivateCount, PrivateFlag, PrivateProperties, MAX_COLOR_ATTACHMENTS, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
-    SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
+    BlitCommandEncoder, BlitOption, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
+    DepthStencilState, Device, Event, Fence, LoadAction,
+    Region, RenderCommandEncoder, RenderPassDescriptor, Resource as RuntimeResource, ResourceUsage,
+    SamplerState, ScissorRect, SharedEvent, StoreAction, Viewport, VisibilityResultMode,
 };
+use crate::purge::{Cause, Purge, Resource};
+use crate::library::{Function, Library};
+use crate::resources::{Buffer, PurgeableState, ResourceOptions};
+use crate::archive::BinaryArchive;
+use crate::pipelines::{ComputePipelineState, RenderPipelineState};
+use crate::ownership::{Owner, Ownership};
+use std::sync::{Arc, Mutex};
+use crate::texture::{Texture, TextureDescriptor};
+use crate::heap::{Heap, HeapDescriptor, HeapType};
+type Deallocator = Box<dyn FnOnce(NonNull<u8>, u64) + Send>;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::time::Duration;
-use metal2vulkan_runtime::{CommandBufferError, FailureOrigin, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter};
+use metal2vulkan_runtime::{CommandBufferError, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter};
 
 thread_local! {
     static LAST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static COMPLETING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SCHEDULING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn set_error(why: String) {
+pub(crate) fn set_error(why: String) {
     LAST.with(|last| {
         let mut last = last.borrow_mut();
         last.clear();
@@ -51,8 +63,10 @@ fn guard<T>(fallback: T, body: impl FnOnce() -> Result<T, String>) -> T {
             set_error(why);
             fallback
         }
-        Err(_) => {
-            set_error("panic in the Metal runtime".into());
+        Err(payload) => {
+            let why = payload.downcast_ref::<String>().map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("unknown panic payload");
+            set_error(format!("panic in the Metal runtime: {why}"));
             fallback
         }
     }
@@ -102,6 +116,8 @@ where
 fn e<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> String {
     move |error| format!("{what}: {error:?}")
 }
+
+fn narrow(value: u64) -> Result<u32, String> { u32::try_from(value).map_err(|_| format!("Metal integer {value} exceeds u32")) }
 
 fn options(value: u64) -> Result<ResourceOptions, String> {
     ResourceOptions::from_raw(value).map_err(e("resource options"))
@@ -156,127 +172,88 @@ pub unsafe extern "C" fn nmb_function_constant_air(length: *mut usize) -> *const
 
 // ---- device ----
 
-pub struct NmbDevice(Device, std::sync::OnceLock<PrivateProperties>, std::sync::Mutex<NoCopyPages>);
-
-impl NmbDevice {
-    /// The runtime judges the private properties by the family rows once.
-    fn private(&self) -> &PrivateProperties {
-        self.1.get_or_init(|| self.0.private_properties())
-    }
-}
+pub struct NmbDevice(Device, std::sync::Arc<crate::archive::Registry>, std::sync::Mutex<NoCopyPages>, std::sync::Arc<Purge>, std::sync::Arc<crate::ycbcr::YCbCrConverter>);
 
 /// # Safety
 /// `loader` and `cache` are C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_char) -> *mut NmbDevice {
+    // SAFETY: unchanged loader/cache contract, with default worker scheduling.
+    unsafe { nmb_device_open_with_worker_start(loader, cache, None) }
+}
+
+/// As `nmb_device_open`; `worker_start` is a process-lifetime, thread-safe callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_device_open_with_worker_start(loader: *const c_char, cache: *const c_char, worker_start: Option<extern "C" fn()>) -> *mut NmbDevice {
     guard(std::ptr::null_mut(), || {
         if loader.is_null() || cache.is_null() {
             return Err("loader and cache are required".into());
         }
         // SAFETY: the caller's contract.
         let (loader, cache) = unsafe { (CStr::from_ptr(loader), CStr::from_ptr(cache)) };
-        let mut options = DeviceOptions::default();
-        options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
-        options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
-        options.messages = Some(MessageSink::new(observe_message));
-        // A texture over host pages or a buffer whose rows lie apart is an image over the bytes, rendered or written too: the window
-        // server's surfaces and padded framebuffers (3048x2032 BGRA8 at 12288-byte rows, int-251) were otherwise copied in and out of a
-        // shadow image every pass.
-        options.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::InPlaceWrites;
-        // Metal makes a pipeline state's pipeline at its creation and never drops a draw for a pipeline being made; the runtime's
-        // default (PipelineWaitPolicy::Bounded) drops the draws and dispatches of a pipeline not made 4.5 s after the commit, which the
-        // render server showed as missing pieces of the screen while it compiled (int 590aaee2).
-        options.policy.pipeline_waits = metal2vulkan::device::PipelineWaitPolicy::Exact;
-        // Every texture given a shadow image is announced with why no image aliases its bytes (`shadow.log`).
-        options.announce_each.insert(metal2vulkan_runtime::Degradation::ShadowedTexture);
-        let _ = SHADOW_LOG.set(PathBuf::from(cache.to_string_lossy().into_owned()).join("shadow.log"));
-        let device = Device::system_default_with(&options).map_err(e("device"))?;
-        // No caller moves or detaches the pages of a no-copy buffer (the frontend has no rebind or detach): the encoders log no calls
-        // to encode again and hold no surface's buffer per command, which every frame of the render server paid for.
-        device.refuse_rebinds();
-        Ok(boxed(NmbDevice(device, std::sync::OnceLock::new(), std::sync::Mutex::default())))
+        open_runtime_diagnostics(cache.to_string_lossy().as_ref());
+        let (device, registry) = match crate::open_with_worker_start(loader, cache, worker_start) {
+            Ok(opened) => opened,
+            Err(error) => {
+                if std::env::var("SHENG_DIAG").as_deref() == Ok("1") {
+                    eprintln!("{} device-open refused: {error}", diagnostic_stamp());
+                    note_encoder_timing(&format!("device-open refused: {error}"));
+                }
+                return Err(error);
+            }
+        };
+        write_runtime_policy(&device);
+        let purge = Purge::new(&device);
+        let ycbcr = Arc::new(crate::ycbcr::YCbCrConverter::new());
+        Ok(boxed(NmbDevice(device, registry, std::sync::Mutex::default(), purge, ycbcr)))
     })
 }
 
-// What the runtime says through the device's sink, kept as numbers for the plugin's telemetry: each render VkPipeline making the
-// creation log (METAL2VULKAN_LOG_PIPELINES) reports ("... made in <ms> ms[ after waiting <ms> ms for its turn]"), and the other
-// messages by severity with the last warning's text.
-static PIPELINE_MAKINGS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5]; // n, us, max us, waited us, failed
-static OTHER_MESSAGES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];      // info, warning or worse
 static LAST_WARNING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
-fn millis_after(text: &str, marker: &str) -> Option<f64> {
-    let at = text.find(marker)? + marker.len();
-    let rest = &text[at..];
-    let end = rest.find(' ').unwrap_or(rest.len());
-    rest[..end].parse().ok()
-}
+const TIMING_LOG_LIMIT: usize = 512 * 1024;
+struct TimingLog { file: std::fs::File, bytes: usize }
+static TIMING_LOG: std::sync::OnceLock<std::sync::Mutex<TimingLog>> = std::sync::OnceLock::new();
+static POLICY_LOG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-// The distinct reasons textures were given shadow images, their numbers masked, each written once to the cache directory's shadow.log
-// with the first such texture's message, at most SHADOW_REASONS of them.
-static SHADOW_LOG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-static SHADOW_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-const SHADOW_REASONS: usize = 64;
-
-fn note_shadow(text: &str) {
-    let masked: String = text.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
-    let Ok(mut seen) = SHADOW_SEEN.lock() else { return };
-    if seen.len() >= SHADOW_REASONS || seen.contains(&masked) {
-        return;
-    }
-    seen.push(masked);
-    if let Some(path) = SHADOW_LOG.get() {
-        use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{text}");
-        }
+fn open_runtime_diagnostics(cache: &str) {
+    if std::env::var_os("SHENG_DIAG").is_none() { return; }
+    let root = PathBuf::from(cache);
+    let _ = POLICY_LOG.set(root.join("runtime-policy.log"));
+    if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(root.join("timing.log")) {
+        let bytes = file.metadata().map_or(0, |m| m.len() as usize);
+        let _ = TIMING_LOG.set(std::sync::Mutex::new(TimingLog { file, bytes }));
     }
 }
 
-// NATIVE_METAL_WARNINGS=1: each kind of message (its id and the text's first 48 characters) the first time it comes, in full and
-// with its severity, to standard error, for the first 400 kinds. The telemetry keeps only the last warning, and a degradation that
-// draws nothing is otherwise silent.
-fn log_message(message: &DebugMessage) {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    if !*ENABLED.get_or_init(|| std::env::var_os("NATIVE_METAL_WARNINGS").is_some()) {
-        return;
-    }
-    let key = format!("{} {}", message.id_name, message.text.chars().take(48).collect::<String>());
-    let Ok(mut seen) = SEEN.lock() else { return };
-    if seen.len() >= 400 || seen.contains(&key) {
-        return;
-    }
-    seen.push(key);
-    eprintln!("native-metal message {} {:?}: [{}] {}", seen.len(), message.severity, message.id_name, message.text);
+fn diagnostic_stamp() -> String {
+    let boot = std::env::var("NATIVE_METAL_BOOT_SESSION").unwrap_or_else(|_| "unknown".into());
+    let build = option_env!("NMB_COMPONENT_ID").unwrap_or("host-working-tree");
+    let uptime = metal2vulkan_runtime::host_time() / 1000;
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+    format!("boot={boot} build={build} runtime={} uptime_us={uptime} time_us={time}", env!("NMB_RUNTIME_ID"))
 }
 
-fn observe_message(message: &DebugMessage) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if message.id_name == "shadowed-texture" {
-        note_shadow(&message.text);
+fn write_runtime_policy(device: &Device) {
+    let Some(path) = POLICY_LOG.get() else { return; };
+    let text = format!("{}\nunified={}\nextensions={:#?}\nmemory_types={:#?}\nprofile={:#?}\n",
+        diagnostic_stamp(), device.has_unified_memory(), device.extensions(),
+        device.memory_types(), device.translator().profile());
+    let text: String = text.chars().take(64 * 1024).collect();
+    let _ = std::fs::write(path, text);
+}
+
+fn note_encoder_timing(text: &str) {
+    use std::io::Write;
+    let Some(log) = TIMING_LOG.get() else { return; };
+    let Ok(mut log) = log.lock() else { return; };
+    let text: String = text.chars().take(4096).collect();
+    let line = format!("{} {text}\n", diagnostic_stamp());
+    if log.bytes + line.len() > TIMING_LOG_LIMIT {
+        if log.file.set_len(0).is_err() { return; }
+        log.bytes = 0;
     }
-    if message.id_name == "metal2vulkan-pipeline-creation" {
-        let made = millis_after(&message.text, " made in ");
-        let us = made.or_else(|| millis_after(&message.text, " failed in ")).map_or(0, |ms| (ms * 1000.0) as u64);
-        PIPELINE_MAKINGS[0].fetch_add(1, Relaxed);
-        PIPELINE_MAKINGS[1].fetch_add(us, Relaxed);
-        PIPELINE_MAKINGS[2].fetch_max(us, Relaxed);
-        PIPELINE_MAKINGS[3].fetch_add(millis_after(&message.text, " after waiting ").map_or(0, |ms| (ms * 1000.0) as u64), Relaxed);
-        if made.is_none() {
-            PIPELINE_MAKINGS[4].fetch_add(1, Relaxed);
-        }
-        return;
-    }
-    log_message(message);
-    if message.severity >= MessageSeverity::Warning {
-        OTHER_MESSAGES[1].fetch_add(1, Relaxed);
-        if let Ok(mut last) = LAST_WARNING.lock() {
-            *last = message.text.chars().take(160).collect();
-        }
-    } else {
-        OTHER_MESSAGES[0].fetch_add(1, Relaxed);
-    }
+    if log.file.write_all(line.as_bytes()).is_ok() { log.bytes += line.len(); }
 }
 
 /// The translator source the runtime was built from (its pin and recorded patches, `build-native-metal-bridge.py`), which keys the shader
@@ -290,23 +267,10 @@ pub extern "C" fn nmb_runtime_build() -> *const c_char {
 /// warning or worse), and the device's shader cache hits, misses and writes.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_work_stats(device: *const NmbDevice, out: *mut u64) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
     guard(false, || {
-        if out.is_null() {
-            return Err("null stats".into());
-        }
-        // SAFETY: the header's ten words.
-        let out = unsafe { std::slice::from_raw_parts_mut(out, 10) };
-        for (i, v) in PIPELINE_MAKINGS.iter().enumerate() {
-            out[i] = v.load(Relaxed);
-        }
-        out[5] = OTHER_MESSAGES[0].load(Relaxed);
-        out[6] = OTHER_MESSAGES[1].load(Relaxed);
-        let cache = get(device)?.0.shader_cache_statistics();
-        out[7] = cache.hits;
-        out[8] = cache.misses;
-        out[9] = cache.writes;
-        Ok(true)
+        get(device)?;
+        if out.is_null() { return Err("null legacy statistics output".into()); }
+        Err("runtime-v1 statistics schema is unavailable; use runtime-v2 memory and metrics snapshots".into())
     })
 }
 
@@ -315,38 +279,9 @@ pub extern "C" fn nmb_device_work_stats(device: *const NmbDevice, out: *mut u64)
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_shader_cache_detail(device: *const NmbDevice, out: *mut u64) -> bool {
     guard(false, || {
-        if out.is_null() {
-            return Err("null stats".into());
-        }
-        // SAFETY: the header's 24 words.
-        let out = unsafe { std::slice::from_raw_parts_mut(out, 24) };
-        let c = get(device)?.0.shader_cache_statistics();
-        let words = [
-            c.hits,
-            c.misses,
-            c.function_hits,
-            c.function_misses,
-            c.compute_pipeline_hits,
-            c.compute_pipeline_misses,
-            c.render_pipeline_hits,
-            c.render_pipeline_misses,
-            c.rejected,
-            c.read_failures,
-            c.writes,
-            c.writes_queued,
-            c.writes_on_thread,
-            c.written_bytes,
-            c.queued_hits,
-            c.write_failures,
-            c.evictions,
-            c.driver_loads,
-            c.driver_pipeline_hits,
-            c.driver_pipeline_misses,
-            c.driver_saves,
-        ];
-        out.fill(0);
-        out[..words.len()].copy_from_slice(&words);
-        Ok(true)
+        get(device)?;
+        if out.is_null() { return Err("null legacy statistics output".into()); }
+        Err("runtime-v1 statistics schema is unavailable; use runtime-v2 memory and metrics snapshots".into())
     })
 }
 
@@ -356,16 +291,30 @@ pub extern "C" fn nmb_device_shader_cache_detail(device: *const NmbDevice, out: 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_texture_counts(device: *const NmbDevice, out: *mut u64) -> bool {
     guard(false, || {
-        if out.is_null() {
-            return Err("null counts".into());
-        }
-        // SAFETY: the header's eight words.
-        let out = unsafe { std::slice::from_raw_parts_mut(out, 8) };
-        let w = get(device)?.0.work_counts();
-        out.copy_from_slice(&[w.host_textures_in_place, w.pitched_host_images, w.host_texture_shadows_refused_pitch,
-                              w.host_texture_shadows_refused_image, w.shadowed_textures, w.shadow_copies, w.shadow_texels_copied_back,
-                              w.host_texture_shadows_render_target]);
-        Ok(true)
+        get(device)?;
+        if out.is_null() { return Err("null legacy statistics output".into()); }
+        Err("runtime-v1 statistics schema is unavailable; use runtime-v2 memory and metrics snapshots".into())
+    })
+}
+
+/// The warm pass and where work ran, into the caller's eight words: records warmed, failed and unread, driver bytes the pass added; scheduler
+/// passes and batches submitted on the committing thread; render log waits, and encoder ends the lowering thread lowered.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_flow_counts(device: *const NmbDevice, out: *mut u64) -> bool {
+    guard(false, || {
+        get(device)?;
+        if out.is_null() { return Err("null legacy statistics output".into()); }
+        Err("runtime-v1 statistics schema is unavailable; use runtime-v2 memory and metrics snapshots".into())
+    })
+}
+
+/// Submission grouping, command-pool reuse, in-place passes and commit costs, into the header's fifteen words.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_fast_path_counts(device: *const NmbDevice, out: *mut u64) -> bool {
+    guard(false, || {
+        get(device)?;
+        if out.is_null() { return Err("null legacy statistics output".into()); }
+        Err("runtime-v1 statistics schema is unavailable; use runtime-v2 memory and metrics snapshots".into())
     })
 }
 
@@ -375,15 +324,78 @@ pub extern "C" fn nmb_device_texture_counts(device: *const NmbDevice, out: *mut 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_pass_counts(device: *const NmbDevice, out: *mut u64) -> bool {
     guard(false, || {
-        if out.is_null() {
-            return Err("null counts".into());
+        get(device)?;
+        if out.is_null() { return Err("null legacy statistics output".into()); }
+        Err("runtime-v1 statistics schema is unavailable; use runtime-v2 memory and metrics snapshots".into())
+    })
+}
+
+/// Runtime v2 memory counters. Fields overlap; each counter is sampled independently.
+#[repr(C)]
+pub struct NmbRuntimeMemory {
+    pub version: u64,
+    pub sample_ns: u64,
+    pub shared_allocation_bytes: u64,
+    pub private_allocation_bytes: u64,
+    pub shared_placed_bytes: u64,
+    pub private_placed_bytes: u64,
+    pub shared_idle_bytes: u64,
+    pub private_idle_bytes: u64,
+    pub shared_reserve_bytes: u64,
+    pub private_reserve_bytes: u64,
+    pub shared_idle_age_ns: u64,
+    pub private_idle_age_ns: u64,
+    pub import_bytes: u64,
+    pub export_bytes: u64,
+    pub surface_import_bytes: u64,
+    pub imports: u64,
+    pub command_buffers: u64,
+    pub releases_waiting: u64,
+    pub allocations_freed: u64,
+    pub texture_block_bytes: u64,
+    pub texture_block_held_bytes: u64,
+    pub shared_buffer_bytes: u64,
+    pub private_buffer_bytes: u64,
+}
+
+/// # Safety
+/// `out` points to one writable `NmbRuntimeMemory`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_device_runtime_memory(device: *const NmbDevice, out: *mut NmbRuntimeMemory) -> bool {
+    guard(false, || {
+        if std::env::var("SHENG_DIAG").as_deref() != Ok("1") {
+            return Ok(false);
         }
-        // SAFETY: the header's ten words.
-        let out = unsafe { std::slice::from_raw_parts_mut(out, 10) };
-        let w = get(device)?.0.work_counts();
-        out.copy_from_slice(&[w.render_passes_begun_instances, w.inline_passes_split, w.instance_splits_barrier,
-                              w.instance_splits_tile_memory, w.instance_splits_memoryless_write, w.instance_splits_pending_pipeline,
-                              w.stand_ins_made, w.stand_in_bytes, w.stand_in_copies_made, w.stand_in_copies_made_at_draws]);
+        // SAFETY: the caller supplies one writable record.
+        let out = unsafe { out.as_mut() }.ok_or("null memory snapshot")?;
+        let counters = get(device)?.0.counters();
+        let g = counters.gauges();
+        let m = counters.metrics();
+        *out = NmbRuntimeMemory {
+            version: 2,
+            sample_ns: metal2vulkan_runtime::host_time(),
+            shared_allocation_bytes: g.shared_allocation_bytes,
+            private_allocation_bytes: g.private_allocation_bytes,
+            shared_placed_bytes: g.shared_placed_bytes,
+            private_placed_bytes: g.private_placed_bytes,
+            shared_idle_bytes: g.shared_idle_bytes,
+            private_idle_bytes: g.private_idle_bytes,
+            shared_reserve_bytes: g.shared_reserve_bytes,
+            private_reserve_bytes: g.private_reserve_bytes,
+            shared_idle_age_ns: g.shared_idle_age_nanos,
+            private_idle_age_ns: g.private_idle_age_nanos,
+            import_bytes: g.import_bytes,
+            export_bytes: g.export_bytes,
+            surface_import_bytes: g.surface_import_bytes,
+            imports: g.imports,
+            command_buffers: g.command_buffers,
+            releases_waiting: g.releases_waiting,
+            allocations_freed: m.allocations_freed,
+            texture_block_bytes: g.texture_block_bytes,
+            texture_block_held_bytes: g.texture_block_held_bytes,
+            shared_buffer_bytes: g.shared_buffer_bytes,
+            private_buffer_bytes: g.private_buffer_bytes,
+        };
         Ok(true)
     })
 }
@@ -394,32 +406,149 @@ pub extern "C" fn nmb_device_pass_counts(device: *const NmbDevice, out: *mut u64
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_memory_counts(device: *const NmbDevice, out: *mut u64) -> bool {
     guard(false, || {
-        if out.is_null() {
-            return Err("null counts".into());
-        }
-        // SAFETY: the header's ten words.
-        let out = unsafe { std::slice::from_raw_parts_mut(out, 10) };
-        let w = get(device)?.0.work_counts();
-        out.copy_from_slice(&[w.pooled_memory_bytes_live, w.pooled_memory_bytes_used, w.empty_memory_bytes_live,
-                              w.dedicated_memory_bytes_live, w.imported_memory_bytes_live, w.device_memory_allocated,
-                              w.memory_blocks_live, w.dedicated_memory_blocks_live, w.gpu_pool_blocks_made, w.gpu_pool_blocks_released]);
-        Ok(true)
+        get(device)?;
+        if out.is_null() { return Err("null legacy statistics output".into()); }
+        Err("runtime-v1 statistics schema is unavailable; use runtime-v2 memory and metrics snapshots".into())
+    })
+}
+
+/// The runtime's live blocks of its own device memory by what holds them and by size, into the caller's 48 words:
+/// seven size classes each (at most 16, 32, 40, 48, 56 and 64 MiB, and larger) of the pooled blocks with a placement, the pooled
+/// blocks kept empty, the spare image blocks, the dedicated blocks of an image and those of a buffer; then the bytes of the spare
+/// blocks and of the dedicated blocks of images and of buffers; then, of the blocks of a lazily allocated memory type, those with a
+/// placement and those kept without one, each as blocks, bytes, blocks the driver committed and bytes it committed; then the blocks
+/// and bytes of buffers' own imported pages.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_memory_kinds(device: *const NmbDevice, out: *mut u64) -> bool {
+    guard(false, || {
+        get(device)?;
+        if out.is_null() { return Err("null legacy statistics output".into()); }
+        Err("runtime-v1 statistics schema is unavailable; use runtime-v2 memory and metrics snapshots".into())
+    })
+}
+
+/// The driver pipelines the runtime made, into the caller's eight words: `VkPipeline`s its pipeline states' variants made, of them
+/// those made at a state's creation and how many of those a draw or dispatch took, those a host step made at a draw or dispatch,
+/// the nanoseconds its graphics and its compute pipeline makings spent inside the driver, the functions translated and the shader
+/// modules made. Counters the runtime keeps at all times: the creation log need not be on.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_pipeline_counts(device: *const NmbDevice, out: *mut u64) -> bool {
+    guard(false, || {
+        get(device)?;
+        if out.is_null() { return Err("null legacy statistics output".into()); }
+        Err("runtime-v1 statistics schema is unavailable; use runtime-v2 memory and metrics snapshots".into())
     })
 }
 
 /// The runtime's command buffer stages (bridge patch 0022, `stage_trace.rs`) from sequence `from` on, at most `max` records of
 /// {u64 host uptime ns, u64 id, u32 sequence, u16 stage, u16 arg}: how many were written; `*next` the sequence to ask for next.
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_stage_ring_read(from: u64, out: *mut metal2vulkan_runtime::stage_trace::StageRecord, max: usize,
+pub extern "C" fn nmb_stage_ring_read(from: u64, out: *mut crate::trace::StageRecord, max: usize,
                                       next: *mut u64) -> usize {
     if out.is_null() || next.is_null() {
         return 0;
     }
     // SAFETY: the caller's `max` records and its word.
     let records = unsafe { std::slice::from_raw_parts_mut(out, max) };
-    let (count, following) = metal2vulkan_runtime::stage_trace::read(from, records);
+    let (count, following) = crate::trace::read(from, records);
     unsafe { *next = following };
     count
+}
+
+/// Name the read-only system cache layer for the device opened after this call (bridge patch 0036): the directory at `root`, read
+/// only where it, every directory on the way to an entry and the entry are owned by one of the `count` user ids at `owners` and
+/// not writable by group or others, and never through a link. False with the reason in `nmb_last_error` where the directory fails
+/// that test; no layer is named then. A null `root` names none.
+///
+/// # Safety
+/// `root` is null or a C string; `owners` points at `count` user ids.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_system_cache_open(root: *const c_char, owners: *const u32, count: usize) -> bool {
+    guard(false, || {
+        crate::system_cache::set_system_layer(None);
+        if root.is_null() {
+            return Ok(true);
+        }
+        if owners.is_null() || count == 0 {
+            return Err("system cache: no owner".into());
+        }
+        // SAFETY: the caller's contract.
+        let (root, owners) = unsafe { (CStr::from_ptr(root), std::slice::from_raw_parts(owners, count)) };
+        let layer = crate::system_cache::SystemLayer::open(&PathBuf::from(root.to_string_lossy().into_owned()), owners)
+            .map_err(|why| format!("system cache: {why}"))?;
+        crate::system_cache::set_system_layer(Some(std::sync::Arc::new(layer)));
+        Ok(true)
+    })
+}
+
+/// Whether the cache directory of the device opened after this call makes its directories and entries readable by everyone
+/// (0755, 0644) instead of by their owner alone: the directory of the process that fills the system layer.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_cache_readable_by_all(on: bool) {
+    crate::system_cache::set_cache_readable_by_all(on);
+}
+
+/// The system layer's counts into the caller's four words: entries read from it and accepted, entries whose contents were refused,
+/// levels refused for their kind, owner or mode, and the accepted entries' bytes. False without a layer.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_system_cache_counts(out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null counts".into());
+        }
+        let Some(layer) = crate::system_cache::system_layer() else {
+            return Ok(false);
+        };
+        let c = layer.counts();
+        // SAFETY: the header's four words.
+        unsafe { std::slice::from_raw_parts_mut(out, 4) }.copy_from_slice(&[c.accepted, c.rejected, c.refused, c.accepted_bytes]);
+        Ok(true)
+    })
+}
+
+/// The bytes of the file at `relative` under the system layer, read by the layer's rules, at most `limit`: a block of `malloc`
+/// the caller frees, its length in `length`; null where there is no layer or the file is absent, refused or longer. The caller
+/// checks the contents and reports the verdict (`nmb_system_cache_verdict`).
+///
+/// # Safety
+/// `relative` is a C string and `length` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_system_cache_read(relative: *const c_char, limit: u64, length: *mut usize) -> *mut u8 {
+    guard(std::ptr::null_mut(), || {
+        if relative.is_null() || length.is_null() {
+            return Err("system cache read: null argument".into());
+        }
+        let Some(layer) = crate::system_cache::system_layer() else {
+            return Ok(std::ptr::null_mut());
+        };
+        // SAFETY: the caller's contract.
+        let relative = unsafe { CStr::from_ptr(relative) }.to_string_lossy().into_owned();
+        let Some(bytes) = layer.read(std::path::Path::new(&relative), limit) else {
+            return Ok(std::ptr::null_mut());
+        };
+        // SAFETY: a block of the bytes' length (at least one byte), filled from them; `length` is writable.
+        unsafe {
+            let block = libc::malloc(bytes.len().max(1)).cast::<u8>();
+            if block.is_null() {
+                return Err("system cache read: no memory".into());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), block, bytes.len());
+            *length = bytes.len();
+            Ok(block)
+        }
+    })
+}
+
+/// Count what the caller made of `bytes` bytes `nmb_system_cache_read` gave: accepted, or refused by its own check.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_system_cache_verdict(accepted: bool, bytes: u64) {
+    if let Some(layer) = crate::system_cache::system_layer() {
+        if accepted {
+            layer.accepted(bytes);
+        } else {
+            layer.rejected();
+        }
+    }
 }
 
 /// Free the runtime's spare dedicated blocks and kept empty pooled blocks (bridge patch 0021), as Metal gives its resource cache's
@@ -429,25 +558,88 @@ pub extern "C" fn nmb_device_release_kept_memory(device: *const NmbDevice) -> us
     guard(0, || Ok(get(device)?.0.release_kept_memory()))
 }
 
+/// Discard the device's resources that are Volatile or Empty and idle (NativeMetalPurge.rs): `cause` 0 for the system's memory
+/// pressure signal, which takes every such resource, 1 for the age timer, which takes those idle for `idle_ms`. The bytes discarded.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_purge(device: *const NmbDevice, cause: u32, idle_ms: u64) -> u64 {
+    guard(0, || {
+        let cause = match cause {
+            0 => Cause::Pressure,
+            1 => Cause::Age,
+            _ => return Err(format!("purge cause {cause}")),
+        };
+        Ok(get(device)?.3.sweep(cause, Duration::from_millis(idle_ms)))
+    })
+}
+
+/// How many of the device's resources a later sweep may still discard: Volatile or Empty with memory, in use or not idle long enough.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_purge_pending(device: *const NmbDevice) -> u64 {
+    guard(0, || Ok(get(device)?.3.pending() as u64))
+}
+
+/// The age an idle Volatile or Empty resource is discarded at, in milliseconds: the runtime's spare block age.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_purge_age_ms() -> u64 {
+    Purge::age().as_millis() as u64
+}
+
+/// What the device discarded and placed again, into the caller's sixteen words (`Purge::counts`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_purge_counts(device: *const NmbDevice, out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null counts".into());
+        }
+        // SAFETY: the header's sixteen words.
+        get(device)?.3.counts(unsafe { std::slice::from_raw_parts_mut(out, 16) });
+        Ok(true)
+    })
+}
+
+/// A command buffer names the buffer from now until `nmb_buffer_unhold`: it is not discarded meanwhile. Called before the command
+/// that names it is encoded. True where the buffer is discarded now: its caller names it without having set it NonVolatile first.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_buffer_hold(buffer: *const NmbBuffer) -> bool {
+    guard(false, || Ok(get(buffer)?.0.hold()))
+}
+
+/// The command buffer that held the buffer completed, or went without a commit.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_buffer_unhold(buffer: *const NmbBuffer) {
+    guard((), || Ok(get(buffer)?.0.unhold()))
+}
+
+/// `nmb_buffer_hold` for a texture.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_hold(texture: *const NmbTexture) -> bool {
+    guard(false, || Ok(get(texture)?.0.hold()))
+}
+
+/// `nmb_buffer_unhold` for a texture.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_unhold(texture: *const NmbTexture) {
+    guard((), || Ok(get(texture)?.0.unhold()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_heap_hold(heap: *const NmbHeap) -> bool {
+    guard(false, || Ok(get(heap)?.0.hold()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_heap_unhold(heap: *const NmbHeap) {
+    guard((), || Ok(get(heap)?.0.unhold()))
+}
+
 /// The call stacks that allocated device memory of 4 MiB or more (bridge patch 0020), most bytes first, into the caller's `max` records
 /// of twelve words: bytes, allocations, then ten return addresses (0 past the stack's end). Returns the records written.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_allocation_sites(out: *mut u64, max: usize) -> usize {
-    if out.is_null() {
-        return 0;
-    }
-    let sites = metal2vulkan_runtime::allocation_sites();
-    let count = sites.len().min(max);
-    // SAFETY: the caller's `max` records of twelve words.
-    let out = unsafe { std::slice::from_raw_parts_mut(out, count * 12) };
-    for (record, site) in out.chunks_mut(12).zip(&sites) {
-        record[0] = site.bytes;
-        record[1] = site.count;
-        for (word, frame) in record[2..].iter_mut().zip(site.frames) {
-            *word = frame as u64;
-        }
-    }
-    count
+    guard(0, || {
+        if out.is_null() || max == 0 { return Err("empty allocation-site output".into()); }
+        Err("runtime-v1 address-stack schema is unavailable; runtime-v2 exposes allocation categories in its metrics".into())
+    })
 }
 
 /// Separate artifact and driver-record counters, mirroring the C ABI.
@@ -472,16 +664,9 @@ pub struct NmbShaderCacheStats {
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_shader_cache_stats(device: *const NmbDevice, out: *mut NmbShaderCacheStats) -> bool {
     guard(false, || {
-        let out = get_mut(out)?;
-        let stats = get(device)?.0.shader_cache_statistics();
-        *out = NmbShaderCacheStats {
-            hits: stats.hits, misses: stats.misses, rejected: stats.rejected,
-            read_failures: stats.read_failures, writes: stats.writes, write_failures: stats.write_failures, evictions: stats.evictions,
-            driver_loads: stats.driver_loads, driver_hits: stats.driver_pipeline_hits, driver_misses: stats.driver_pipeline_misses,
-            driver_saves: stats.driver_saves, driver_truncated: stats.driver_data_truncated,
-            driver_mismatched: stats.driver_data_mismatched, driver_unchanged: stats.driver_data_unchanged,
-        };
-        Ok(true)
+        get(device)?;
+        if out.is_null() { return Err("null legacy statistics output".into()); }
+        Err("runtime-v1 statistics schema is unavailable; use runtime-v2 memory and metrics snapshots".into())
     })
 }
 
@@ -498,12 +683,18 @@ pub extern "C" fn nmb_device_release(device: *mut NmbDevice) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_name(device: *const NmbDevice, out: *mut c_char, size: usize) -> usize {
-    guard(0, || Ok(copy_out(get(device)?.0.name(), out, size)))
+    guard(0, || {
+        let raw = get(device)?.0.raw();
+        // SAFETY: the runtime owns the live instance and physical device throughout this call.
+        let properties = unsafe { raw.instance.get_physical_device_properties(raw.physical_device) };
+        let name = properties.device_name_as_c_str().map_err(e("Vulkan device name"))?.to_string_lossy();
+        Ok(copy_out(&name, out, size))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_max_buffer_length(device: *const NmbDevice) -> u64 {
-    guard(0, || Ok(get(device)?.0.properties().max_buffer_length))
+    guard(0, || Ok(get(device)?.0.translator().metal_properties().max_buffer_length.min(metal2vulkan_runtime::MAX_BUFFER_LENGTH)))
 }
 
 /// `maxThreadsPerThreadgroup` into the caller's three words.
@@ -513,16 +704,16 @@ pub extern "C" fn nmb_device_max_threads_per_threadgroup(device: *const NmbDevic
         if out.is_null() {
             return Err("null size".into());
         }
-        let s = get(device)?.0.properties().max_threads_per_threadgroup;
+        let s = get(device)?.0.translator().metal_properties().max_threads_per_threadgroup;
         // SAFETY: the header's three words.
-        unsafe { std::slice::from_raw_parts_mut(out, 3) }.copy_from_slice(&[s.width, s.height, s.depth]);
+        unsafe { std::slice::from_raw_parts_mut(out, 3) }.copy_from_slice(&s.map(u64::from));
         Ok(true)
     })
 }
 
 /// The device selectors `nmb_device_answer` takes beyond Apple's private counts and flags: the selector and its kind
 /// (the header's NMB_ANSWER_* values).
-const PUBLIC_ANSWERS: &[(&str, u32)] = &[
+pub(crate) const PUBLIC_ANSWERS: &[(&str, u32)] = &[
     ("maxThreadgroupMemoryLength", 0),
     ("argumentBuffersSupport", 0),
     ("readWriteTextureSupport", 0),
@@ -552,13 +743,10 @@ const PUBLIC_ANSWERS: &[(&str, u32)] = &[
 fn answer_selectors() -> &'static [(std::ffi::CString, u32)] {
     static ALL: std::sync::OnceLock<Vec<(std::ffi::CString, u32)>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
-        let counts = PrivateCount::ALL.into_iter().map(|c| (c.selector(), 0));
-        let flags = PrivateFlag::ALL.into_iter().map(|f| (f.selector(), 1));
-        counts
-            .chain(flags)
+        crate::capabilities::PRIVATE_COUNTS.iter().map(|s| (*s, 0))
+            .chain(crate::capabilities::PRIVATE_FLAGS.iter().map(|s| (*s, 1)))
             .chain(PUBLIC_ANSWERS.iter().copied())
-            .map(|(s, kind)| (std::ffi::CString::new(s).expect("selector"), kind))
-            .collect()
+            .map(|(s, kind)| (std::ffi::CString::new(s).expect("selector"), kind)).collect()
     })
 }
 
@@ -576,99 +764,18 @@ pub unsafe extern "C" fn nmb_device_answer_selector(index: usize, kind: *mut u32
     selector.as_ptr()
 }
 
-/// The GPU families of the target hardware (iPad7,1, A10X: MTLGPUFamilyApple3 and the families below it), which the target OS was built
-/// against and which `supportsFamily:` answers true even where rows of Apple's tables are not exact here. The OS takes its only working path
-/// through them: Core Image's Metal context needs Apple2 (`CIMetalDeviceIsSupported`), and without it falls back to an OpenGL ES context
-/// this device has none of (iconservicesagent crashed in `CI::GLContext::init`, int-155); QuartzCore splits a frame into command buffers of
-/// 128 draws where Apple3 is false (`MetalContext::flush`). Each waived row stays the runtime's own refusal where it is used, and
-/// `nmb_device_family_waivers` names them for the journal.
-const TARGET_FAMILIES: [GpuFamily; 5] =
-    [GpuFamily::Apple1, GpuFamily::Apple2, GpuFamily::Apple3, GpuFamily::Common1, GpuFamily::Common2];
-
 /// The rows of Apple's tables the device does not meet in the target families `supportsFamily:` answers true (`TARGET_FAMILIES`), one
 /// family per line ("Apple2 4: <row> ..."), into `out` (NUL-terminated); the length the whole text needs.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_family_waivers(device: *const NmbDevice, out: *mut c_char, size: usize) -> usize {
     guard(0, || {
-        let d = &get(device)?.0;
-        let mut text = String::new();
-        for family in TARGET_FAMILIES {
-            let blockers = d.family_blockers(family);
-            text += &format!("{family:?} {}:", blockers.len());
-            for r in &blockers {
-                text += &format!(" {}", r.row.label());
-                if let FamilyRow::Format(_, capability) = r.row {
-                    text += &format!("/{capability:?}");
-                }
-                text += ";";
-            }
-            text.push('\n');
-        }
-        if !out.is_null() && size > 0 {
-            let n = text.len().min(size - 1);
-            // SAFETY: `out` holds `size` bytes (the caller's contract).
-            unsafe {
-                std::ptr::copy_nonoverlapping(text.as_ptr(), out.cast::<u8>(), n);
-                *out.add(n) = 0;
-            }
-        }
-        Ok(text.len())
+        let text = format!("runtime-v2 unsupported features: {:#?}", get(device)?.0.translator().metal_properties().unsupported_features);
+        Ok(copy_out(&text, out, size))
     })
 }
 
 fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String> {
-    let d = &device.0;
-    let p = d.properties();
-    let none = || format!("the device has no answer for {selector}");
-    if let Some(c) = PrivateCount::ALL.into_iter().find(|c| c.selector() == selector) {
-        return device.private().count(c).value().ok_or_else(none);
-    }
-    if let Some(f) = PrivateFlag::ALL.into_iter().find(|f| f.selector() == selector) {
-        return device.private().flag(f).value().map(u64::from).ok_or_else(none);
-    }
-    let gap = |r: Result<bool, metal2vulkan_runtime::RuntimeGap>| r.map(u64::from).map_err(|g| format!("{selector}: {g:?}"));
-    let format_supported = |f: PixelFormat| d.pixel_format_capabilities(f) != metal2vulkan_runtime::FormatCapabilities::NONE;
-    Ok(match selector {
-        "maxThreadgroupMemoryLength" => p.max_threadgroup_memory_length,
-        "argumentBuffersSupport" => p.argument_buffers_support.as_raw() as u64,
-        "readWriteTextureSupport" => p.read_write_texture_support.as_raw() as u64,
-        // The runtime's pass takes MAX_COLOR_ATTACHMENTS; the device's Vulkan limits bound what a pipeline links.
-        "maxColorAttachments" => {
-            let l = &p.description.limits;
-            (MAX_COLOR_ATTACHMENTS as u64).min(l.max_color_attachments.min(l.max_fragment_output_attachments) as u64)
-        }
-        // The runtime binds a buffer at any offset within it (render.rs, setVertexBuffer); 4 is a scalar's alignment, which the shader's
-        // own loads need.
-        "minConstantBufferAlignmentBytes" => 4,
-        "deviceLinearReadOnlyTextureAlignmentBytes" => {
-            device.private().count(PrivateCount::DeviceLinearTextureAlignmentBytes).value().ok_or_else(none)?
-        }
-        "areRasterOrderGroupsSupported" | "supportsRasterOrderGroups" => gap(p.are_raster_order_groups_supported())?,
-        "isDepth24Stencil8PixelFormatSupported" => gap(p.is_depth24_stencil8_pixel_format_supported())?,
-        "areProgrammableSamplePositionsSupported" => gap(p.are_programmable_sample_positions_supported())?,
-        "supports32BitFloatFiltering" => p.supports_32bit_float_filtering as u64,
-        // A Memoryless texture is a transient render attachment (texture.rs), which every device makes.
-        "supportsMemorylessRenderTargets" => 1,
-        "supportsSamplerReductionMode" => gap(p.supports_sampler_reduction_mode())?,
-        // Apple's SIMD-group functions: the family's SIMD-scoped barrier and permute rows are exact on the device.
-        "supportsSIMDGroup" => {
-            let rows = d.family_rows(GpuFamily::Apple9);
-            let exact = |r: FeatureRow| rows.iter().any(|a| a.row == FamilyRow::Feature(r) && a.state == RowState::Exact);
-            (exact(FeatureRow::SimdBarrier) && exact(FeatureRow::SimdPermute)) as u64
-        }
-        "supportsYCBCRFormats12" => format_supported(PixelFormat::YCBCR124202P) as u64,
-        "supportsYCBCRPackedFormats12" => format_supported(PixelFormat::YCBCR124202PPACKED) as u64,
-        "minimumLinearTextureAlignmentForPixelFormat:" => p
-            .minimum_linear_texture_alignment_for_pixel_format(raw::<PixelFormat>(arg, "pixel format")?)
-            .map_err(e("minimum linear texture alignment"))?,
-        "supportsTextureSampleCount:" => gap(p.supports_texture_sample_count(arg))?,
-        "supportsVertexAmplificationCount:" => gap(p.supports_vertex_amplification_count(arg))?,
-        "supportsRasterizationRateMapWithLayerCount:" => gap(p.supports_rasterization_rate_map_with_layer_count(arg))?,
-        "supportsFamily:" => (d.supports_family(arg as i64) || TARGET_FAMILIES.iter().any(|f| f.raw() == arg as i64)) as u64,
-        "supportsPrimitiveType:" => p.supports_primitive_type(arg) as u64,
-        "supportsTextureWriteRoundingMode:" => p.supports_texture_write_rounding_mode(arg) as u64,
-        _ => return Err(format!("{selector} is not a device query of the bridge")),
-    })
+    crate::capabilities::answer(&device.0, selector, arg)
 }
 
 /// The runtime's answer on the device to `selector` (one `nmb_device_answer_selector` lists), with `arg` for a selector that takes one.
@@ -697,10 +804,10 @@ pub unsafe extern "C" fn nmb_device_answer(device: *const NmbDevice, selector: *
 pub extern "C" fn nmb_device_linear_bytes_per_row(device: *const NmbDevice, format: u64, width: u64) -> u64 {
     guard(0, || {
         let d = &get(device)?.0;
-        let alignment = d
-            .properties()
-            .minimum_linear_texture_alignment_for_pixel_format(raw::<PixelFormat>(format, "pixel format")?)
-            .map_err(e("linear texture"))?;
+        let alignment = crate::capabilities::linear_texture_alignment(
+            d,
+            raw::<PixelFormat>(format, "pixel format")?,
+        )?;
         let info = d.pixel_format_info(format);
         // Flags bit 0x400: a format of blocks, which the alignment query has refused already.
         if info.flags & 0x400 != 0 || info.words[0] == 0 {
@@ -714,7 +821,9 @@ pub extern "C" fn nmb_device_linear_bytes_per_row(device: *const NmbDevice, form
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_vendor_name(device: *const NmbDevice, out: *mut c_char, size: usize) -> usize {
     guard(0, || {
-        let id = get(device)?.0.properties().vendor_id;
+        let raw = get(device)?.0.raw();
+        // SAFETY: the runtime owns both handles.
+        let id = unsafe { raw.instance.get_physical_device_properties(raw.physical_device) }.vendor_id;
         let name = match id {
             0x5143 => "Qualcomm".to_string(),
             0x106b => "Apple".to_string(),
@@ -730,23 +839,30 @@ pub extern "C" fn nmb_device_vendor_name(device: *const NmbDevice, out: *mut c_c
 
 // ---- buffers ----
 
-pub struct NmbBuffer(Buffer);
+/// A buffer: the runtime's, behind what keeps its purgeable state (NativeMetalPurge.rs), and whether it has a CPU pointer.
+pub struct NmbBuffer(Resource<Buffer>, bool);
+
+impl NmbBuffer {
+    fn of(buffer: Resource<Buffer>) -> Result<NmbBuffer, String> {
+        let cpu = buffer.live()?.contents().is_some();
+        Ok(NmbBuffer(buffer, cpu))
+    }
+}
 
 /// # Safety
 /// `bytes` is null or holds `length` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nmb_buffer_new(device: *mut NmbDevice, length: u64, options_word: u64, bytes: *const c_void) -> *mut NmbBuffer {
     guard(std::ptr::null_mut(), || {
-        let device = &get(device)?.0;
+        let device = get(device)?;
         let options = options(options_word)?;
         let buffer = if bytes.is_null() {
-            device.new_buffer(length, options)
+            Buffer::allocate(&device.0, length, options, None)
         } else {
-            // SAFETY: the caller's contract.
-            let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length as usize) };
-            device.new_buffer_with_bytes(bytes, options)
+            // SAFETY: the C caller provides the address. The VM API validates it while copying.
+            unsafe { Buffer::allocate_from_host(&device.0, length, options, bytes.cast()) }
         };
-        Ok(boxed(NmbBuffer(buffer.map_err(e("buffer"))?)))
+        Ok(boxed(NmbBuffer::of(Resource::kept(&device.3, buffer.map_err(e("buffer"))?, (length, options)))?))
     })
 }
 
@@ -878,8 +994,6 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
         let device = get(device)?;
         // SAFETY: the caller's contract.
         let base = NonNull::new(pointer as *mut u8).ok_or("null memory")?;
-        // SAFETY: the caller's contract.
-        let memory = unsafe { HostMemory::new(base) };
         let modes = options(options_word)?;
         // The runtime's live-import lookup and subsequent join are separate:
         // simultaneous first constructors can allocate distinct imports of the
@@ -904,10 +1018,9 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
             NO_COPY_REMAPS[0].fetch_add(1, Relaxed);
             if changed {
                 NO_COPY_REMAPS[1].fetch_add(1, Relaxed);
-                device.0.host_range_remapped(base, length);
             }
             // SAFETY: as above.
-            let buffer = unsafe { device.0.new_buffer_with_bytes_no_copy(memory, length, modes, deallocator) };
+            let buffer = unsafe { Buffer::import(&device.0, base, length, modes, deallocator) };
             // Noted as they are once the buffer pinned them (pinning for writing may give the range objects of its own).
             match (&buffer, pages_identity(range.0, range.1)) {
                 (Ok(_), Some(pages)) => {
@@ -923,7 +1036,31 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
             }
             buffer
         };
-        Ok(boxed(NmbBuffer(buffer.map_err(e("no-copy buffer"))?)))
+        Ok(boxed(NmbBuffer::of(Resource::fixed(buffer.map_err(e("no-copy buffer"))?))?))
+    })
+}
+
+/// Registers a live surface seed callback (e.g. `IOSurfaceGetSeed`) on an imported no-copy buffer
+/// so OBS-3 submit manifests sample live `cpu_tag` at submit time (M4.8 P0-B1).
+///
+/// # Safety
+/// `surface_seed` and `surface_context` must remain valid until the buffer's import release callback runs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_buffer_set_surface_seed_source(
+    buffer: *mut NmbBuffer,
+    surface_seed: Option<unsafe extern "C" fn(*const c_void) -> u32>,
+    surface_context: *const c_void,
+) -> bool {
+    guard(false, || {
+        let Some(seed_fn) = surface_seed else {
+            return Ok(true);
+        };
+        if surface_context.is_null() {
+            return Ok(true);
+        }
+        // SAFETY: caller guarantees validity until import release callback runs.
+        unsafe { get(buffer)?.0.slot()?.set_surface_seed_source(seed_fn, surface_context) };
+        Ok(true)
     })
 }
 
@@ -934,34 +1071,47 @@ pub extern "C" fn nmb_buffer_release(buffer: *mut NmbBuffer) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_contents(buffer: *const NmbBuffer) -> *mut c_void {
-    guard(std::ptr::null_mut(), || Ok(get(buffer)?.0.contents().map_or(std::ptr::null_mut(), |p| p.as_ptr() as *mut c_void)))
+    guard(std::ptr::null_mut(), || {
+        let buffer = get(buffer)?;
+        // The pointer is the buffer's for its life, as Metal's is: one handed out keeps the buffer's memory where it is.
+        if buffer.1 {
+            buffer.0.pin();
+        }
+        Ok(buffer.0.live()?.contents().map_or(std::ptr::null_mut(), |p| p.as_ptr() as *mut c_void))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_length(buffer: *const NmbBuffer) -> u64 {
-    guard(0, || Ok(get(buffer)?.0.length()))
+    guard(0, || Ok(get(buffer)?.0.bytes()))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_gpu_address(buffer: *const NmbBuffer) -> u64 {
-    guard(0, || Ok(get(buffer)?.0.gpu_address().0))
+    guard(0, || {
+        let buffer = &get(buffer)?.0;
+        // The address is the buffer's for its life too.
+        buffer.pin();
+        Ok(buffer.live()?.gpu_address())
+    })
 }
 
 // ---- heaps ----
 
-pub struct NmbHeap(Heap);
+pub struct NmbHeap(Resource<Heap>);
 
 /// `newHeapWithDescriptor:`: type (0 automatic, 1 placement), size, resource options. Sparse heaps are not made here.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_heap_new(device: *mut NmbDevice, heap_type: u64, size: u64, options_word: u64) -> *mut NmbHeap {
     guard(std::ptr::null_mut(), || {
-        let device = &get(device)?.0;
+        let device = get(device)?;
         let heap_type = HeapType::from_raw(heap_type).map_err(e("heap type"))?;
         if heap_type == HeapType::Sparse {
             return Err("sparse heaps are not implemented".into());
         }
-        let descriptor = HeapDescriptor::new(heap_type, size, options(options_word)?);
-        Ok(boxed(NmbHeap(device.new_heap(&descriptor).map_err(e("heap"))?)))
+        let options = options(options_word)?;
+        let heap = Heap::new(&device.0, &HeapDescriptor::new(heap_type, size, options)).map_err(e("heap"))?;
+        Ok(boxed(NmbHeap(Resource::kept(&device.3, heap, (heap_type, size, options)))))
     })
 }
 
@@ -972,29 +1122,42 @@ pub extern "C" fn nmb_heap_release(heap: *mut NmbHeap) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_heap_size(heap: *const NmbHeap) -> u64 {
-    guard(0, || Ok(get(heap)?.0.size()))
+    guard(0, || Ok(get(heap)?.0.bytes()))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_heap_used_size(heap: *const NmbHeap) -> u64 {
-    guard(0, || Ok(get(heap)?.0.used_size()))
+    guard(0, || Ok(get(heap)?.0.peek().map_or(0, |heap| heap.used_size())))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_heap_allocated_size(heap: *const NmbHeap) -> u64 {
-    guard(0, || Ok(get(heap)?.0.current_allocated_size()))
+    guard(0, || Ok(get(heap)?.0.bytes()))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_heap_max_available_size(heap: *const NmbHeap, alignment: u64) -> u64 {
-    guard(0, || Ok(get(heap)?.0.max_available_size(alignment).map_err(e("heap available size"))?))
+    guard(0, || {
+        let heap = &get(heap)?.0;
+        if let Some(heap) = heap.peek() {
+            return heap.max_available_size(alignment).map_err(e("heap available size"));
+        }
+        // A discarded heap holds nothing (no resource placed in it lives): an empty heap's answer, placing nothing.
+        if alignment != 0 && !alignment.is_power_of_two() {
+            return Err(format!("heap available size: alignment {alignment} is not a power of two"));
+        }
+        Ok(match heap.recipe() {
+            Some((HeapType::Automatic, ..)) => heap.bytes(),
+            _ => 0,
+        })
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_heap_set_purgeable_state(heap: *const NmbHeap, state: u64) -> u64 {
     guard(0, || {
         let state = PurgeableState::from_raw(state).map_err(e("purgeable state"))?;
-        Ok(get(heap)?.0.set_purgeable_state(state).map_err(e("heap purgeable state"))?.raw())
+        get(heap)?.0.set_state(state)
     })
 }
 
@@ -1002,10 +1165,11 @@ pub extern "C" fn nmb_heap_set_purgeable_state(heap: *const NmbHeap, state: u64)
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_heap_new_buffer(heap: *const NmbHeap, length: u64, options_word: u64, offset: u64) -> *mut NmbBuffer {
     guard(std::ptr::null_mut(), || {
-        let heap = &get(heap)?.0;
+        // The tie comes first: a heap that holds a resource is not discarded.
+        let (tie, heap) = (get(heap)?.0.tie(), get(heap)?.0.live()?);
         let options = options(options_word)?;
         let buffer = if offset == u64::MAX { heap.new_buffer(length, options) } else { heap.new_buffer_at_offset(length, options, offset) };
-        Ok(boxed(NmbBuffer(buffer.map_err(e("heap buffer"))?)))
+        Ok(boxed(NmbBuffer::of(Resource::tied(buffer.map_err(e("heap buffer"))?, tie))?))
     })
 }
 
@@ -1013,10 +1177,10 @@ pub extern "C" fn nmb_heap_new_buffer(heap: *const NmbHeap, length: u64, options
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_heap_new_texture(heap: *const NmbHeap, descriptor: *const NmbTextureDescriptor, offset: u64) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
-        let heap = &get(heap)?.0;
+        let (tie, heap) = (get(heap)?.0.tie(), get(heap)?.0.live()?);
         let descriptor = texture_descriptor(descriptor)?;
         let texture = if offset == u64::MAX { heap.new_texture(&descriptor) } else { heap.new_texture_at_offset(&descriptor, offset) };
-        Ok(boxed(NmbTexture(texture.map_err(e("heap texture"))?)))
+        Ok(boxed(NmbTexture(Resource::tied(texture.map_err(e("heap texture"))?, tie))))
     })
 }
 
@@ -1025,7 +1189,7 @@ pub extern "C" fn nmb_heap_new_texture(heap: *const NmbHeap, descriptor: *const 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_heap_texture_size_and_align(device: *const NmbDevice, descriptor: *const NmbTextureDescriptor, out: *mut u64) -> bool {
     guard(false, || {
-        let answer = get(device)?.0.heap_texture_size_and_align(&texture_descriptor(descriptor)?).map_err(e("heap texture size"))?;
+        let answer = get(device)?.0.heap_texture_size_and_align(&texture_descriptor(descriptor)?.runtime()?).map_err(e("heap texture size"))?;
         let out = unsafe { std::slice::from_raw_parts_mut(out, 2) };
         (out[0], out[1]) = (answer.size, answer.align);
         Ok(true)
@@ -1036,7 +1200,7 @@ pub extern "C" fn nmb_device_heap_texture_size_and_align(device: *const NmbDevic
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_heap_buffer_size_and_align(device: *const NmbDevice, length: u64, options_word: u64, out: *mut u64) -> bool {
     guard(false, || {
-        let answer = get(device)?.0.heap_buffer_size_and_align(length, options(options_word)?);
+        let answer = get(device)?.0.heap_buffer_size_and_align(length, options(options_word)?.raw());
         let out = unsafe { std::slice::from_raw_parts_mut(out, 2) };
         (out[0], out[1]) = (answer.size, answer.align);
         Ok(true)
@@ -1061,6 +1225,7 @@ pub struct NmbTextureDescriptor {
     pub framebuffer_only: u64,
     pub is_drawable: u64,
     pub swizzle: u64,
+    pub allow_gpu_optimized_contents: u64,
 }
 
 // Bit 32 distinguishes an explicit all-zero swizzle from an omitted descriptor field.
@@ -1072,7 +1237,7 @@ fn swizzle_of(packed: u64) -> Result<Option<TextureSwizzleChannels>, String> {
 fn swizzle_packed(s: TextureSwizzleChannels) -> u64 {
     (1u64 << 32) | s.red.as_raw() as u64 | (s.green.as_raw() as u64) << 8 | (s.blue.as_raw() as u64) << 16 | (s.alpha.as_raw() as u64) << 24
 }
-pub struct NmbTexture(Texture);
+pub struct NmbTexture(Resource<Texture>);
 
 fn texture_descriptor(d: *const NmbTextureDescriptor) -> Result<TextureDescriptor, String> {
     let d = get(d)?;
@@ -1090,15 +1255,43 @@ fn texture_descriptor(d: *const NmbTextureDescriptor) -> Result<TextureDescripto
     out.rotation = d.rotation;
     out.framebuffer_only = d.framebuffer_only != 0;
     out.is_drawable = d.is_drawable != 0;
+    out.allow_gpu_optimized_contents = d.allow_gpu_optimized_contents != 0;
     if let Some(swizzle) = swizzle_of(d.swizzle)? { out.swizzle = swizzle; }
     Ok(out)
+}
+
+#[cfg(test)]
+mod texture_descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn heap_layout_preserves_the_callers_optimization_policy() {
+        let mut descriptor = NmbTextureDescriptor {
+            kind: TextureType::Type2D.as_raw() as u64,
+            format: PixelFormat::RGBA16Float.as_raw() as u64,
+            width: 242, height: 242, depth: 1, levels: 1, samples: 1, array_length: 1,
+            usage: TextureUsage::SHADER_READ.as_raw() as u64,
+            options: ResourceOptions::private().raw(),
+            rotation: 0, framebuffer_only: 0, is_drawable: 0, swizzle: 0,
+            allow_gpu_optimized_contents: 0,
+        };
+        assert!(!texture_descriptor(&descriptor).unwrap().allow_gpu_optimized_contents);
+        descriptor.allow_gpu_optimized_contents = 1;
+        assert!(texture_descriptor(&descriptor).unwrap().allow_gpu_optimized_contents);
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_new(device: *mut NmbDevice, descriptor: *const NmbTextureDescriptor) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         let descriptor = texture_descriptor(descriptor)?;
-        Ok(boxed(NmbTexture(get(device)?.0.new_texture(&descriptor).map_err(e("texture"))?)))
+        let device = get(device)?;
+        let texture = Texture::allocate(&device.0, &descriptor)?;
+        // A drawable's texture is the display's: never discarded.
+        Ok(boxed(NmbTexture(match descriptor.is_drawable {
+            true => Resource::fixed(texture),
+            false => Resource::kept(&device.3, texture, descriptor),
+        })))
     })
 }
 
@@ -1107,32 +1300,69 @@ pub extern "C" fn nmb_texture_new_on_buffer(buffer: *mut NmbBuffer, descriptor: 
                                             bytes_per_row: u64, iosurface: bool) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         let descriptor = texture_descriptor(descriptor)?;
-        let buffer = &get(buffer)?.0;
-        let texture = if iosurface {
-            buffer.new_texture_with_iosurface_plane(&descriptor, IoSurfacePlane::new(offset, bytes_per_row, false))
-        } else {
-            buffer.new_texture(&descriptor, offset, bytes_per_row)
-        };
-        Ok(boxed(NmbTexture(texture.map_err(e("texture over buffer"))?)))
+        let (tie, buffer) = (get(buffer)?.0.tie(), get(buffer)?.0.live()?);
+        // IOSurface pages are imported once by the frontend. Runtime v2's ordinary
+        // buffer texture handles the image-in-place or synchronized-copy form.
+        let _ = iosurface;
+        let texture = buffer.new_texture(&descriptor, offset, bytes_per_row)?;
+        Ok(boxed(NmbTexture(Resource::tied(texture, tie))))
     })
 }
 
 /// `newTextureWithDescriptor:iosurface:plane:` over a surface with planes: `offset` and `bytes_per_row` are the asked plane's, and a
 /// two-plane surface also gives its OSType, the asked plane, its size and plane 1's offset and rows (`chroma`, 0 and 0 for one plane),
 /// which a two-plane texture reads its second plane from.
+/// # Safety
+/// When `surface_seed` and `surface_context` are non-null, `surface_context` must remain valid
+/// for `surface_seed` for as long as `buffer` is alive.
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_texture_new_on_surface(buffer: *mut NmbBuffer, descriptor: *const NmbTextureDescriptor, offset: u64,
-                                             bytes_per_row: u64, pixel_format: u32, plane: u64, width: u64, height: u64,
-                                             chroma_offset: u64, chroma_bytes_per_row: u64) -> *mut NmbTexture {
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nmb_texture_new_on_surface(device: *mut NmbDevice, buffer: *mut NmbBuffer, descriptor: *const NmbTextureDescriptor,
+                                                    offset: u64, bytes_per_row: u64, pixel_format: u32, plane: u64, width: u64, height: u64,
+                                                    chroma_offset: u64, chroma_bytes_per_row: u64, ycbcr_matrix: u32,
+                                                    surface_seed: Option<crate::ycbcr::SurfaceSeedFn>, surface_context: *const c_void) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         let descriptor = texture_descriptor(descriptor)?;
-        let buffer = &get(buffer)?.0;
-        let mut surface = IoSurfacePlane::new(offset, bytes_per_row, true);
-        if chroma_bytes_per_row != 0 {
-            surface = surface.with_ycbcr(IoSurfaceYCbCr::new(pixel_format, plane, [width, height], chroma_offset, chroma_bytes_per_row));
+        let (tie, buffer) = (get(buffer)?.0.tie(), get(buffer)?.0.live()?);
+        if crate::ycbcr::is_ycbcr_pixel_format(descriptor.pixel_format) {
+            let converter = Arc::clone(&get(device)?.4);
+            let layout = crate::ycbcr::YCbCrSurfaceLayout {
+                luma_offset: offset,
+                luma_bytes_per_row: bytes_per_row,
+                chroma_offset,
+                chroma_bytes_per_row,
+                ostype: pixel_format,
+                plane,
+                surface_width: width,
+                surface_height: height,
+                matrix: crate::ycbcr::YCbCrMatrix::from_raw(ycbcr_matrix),
+            };
+            // SAFETY: caller guarantees `surface_context` outlives `buffer`.
+            let seed = surface_seed.and_then(|f| unsafe { crate::ycbcr::SurfaceSeed::new(f, surface_context) });
+            let source = crate::ycbcr::YCbCrSource::new(converter, (*buffer).clone(), layout, seed);
+            let texture = source.convert(&descriptor)?;
+            return Ok(boxed(NmbTexture(Resource::tied(texture, tie))));
         }
-        let texture = buffer.new_texture_with_iosurface_plane(&descriptor, surface);
-        Ok(boxed(NmbTexture(texture.map_err(e("texture over surface"))?)))
+        let texture = buffer.new_texture(&descriptor, offset, bytes_per_row)?;
+        Ok(boxed(NmbTexture(Resource::tied(texture, tie))))
+    })
+}
+
+/// The process's two-plane YCbCr surface textures, into the caller's fourteen words: made over their planes alone, made with their
+/// converted image, images made later for a texture over its planes at a slot binding that needed one, textures over their planes
+/// that another call made whole, the converted images alive now and the bytes they and their staging copies hold; then the
+/// textures whose planes a function reads in place, and those that keep their image alone by the reason: the device, the layout
+/// (another format, plane 1), a swizzle, the planes' offset, their element count, planes past the surface, no texel buffer view.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_ycbcr_surface_counts(device: *const NmbDevice, out: *mut u64) -> bool {
+    guard(false, || {
+        let device = get(device)?;
+        if out.is_null() { return Err("null YCbCr statistics output".into()); }
+        // SAFETY: the header's fourteen words.
+        let out = unsafe { std::slice::from_raw_parts_mut(out, 14) };
+        out.fill(0);
+        out[1] = device.4.converted_count();
+        Ok(true)
     })
 }
 
@@ -1142,8 +1372,12 @@ pub extern "C" fn nmb_texture_new_linear(buffer: *mut NmbBuffer, descriptor: *co
                                          bytes_per_image: u64) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         let descriptor = texture_descriptor(descriptor)?;
-        let texture = get(buffer)?.0.new_linear_texture(&descriptor, offset, bytes_per_row, bytes_per_image);
-        Ok(boxed(NmbTexture(texture.map_err(e("linear texture"))?)))
+        if descriptor.depth > 1 && bytes_per_image != bytes_per_row.checked_mul(descriptor.height).ok_or("linear image pitch overflow")? {
+            return Err("upstream runtime-v2 has no padded 3D texture-over-buffer layout".into());
+        }
+        let (tie, buffer) = (get(buffer)?.0.tie(), get(buffer)?.0.live()?);
+        let texture = buffer.new_texture(&descriptor, offset, bytes_per_row)?;
+        Ok(boxed(NmbTexture(Resource::tied(texture, tie))))
     })
 }
 
@@ -1152,7 +1386,8 @@ pub extern "C" fn nmb_texture_new_linear(buffer: *mut NmbBuffer, descriptor: *co
 pub extern "C" fn nmb_texture_new_view(texture: *mut NmbTexture, format: u64, kind: u64, levels: *const u64, slices: *const u64, whole: bool)
                                        -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
-        let t = &get(texture)?.0;
+        // The tie comes first: a texture with a view of it is not discarded, since the view shares its memory.
+        let (tie, t) = (get(texture)?.0.tie(), get(texture)?.0.live()?);
         let format = raw::<PixelFormat>(format, "pixel format")?;
         let view = if whole {
             t.new_texture_view(format)
@@ -1165,16 +1400,17 @@ pub extern "C" fn nmb_texture_new_view(texture: *mut NmbTexture, format: u64, ki
             let ranges = (l[0]..l[0].checked_add(l[1]).ok_or("levels overflow")?, s[0]..s[0].checked_add(s[1]).ok_or("slices overflow")?);
             t.new_texture_view_with_levels_slices(format, raw::<TextureType>(kind, "texture type")?, ranges.0, ranges.1)
         };
-        Ok(boxed(NmbTexture(view.map_err(e("texture view"))?)))
+        Ok(boxed(NmbTexture(Resource::tied(view.map_err(e("texture view"))?, tie))))
     })
 }
 
-/// `setPurgeableState:` on a texture: the runtime's answer as Metal's raw state, 0 where it fails.
+/// `setPurgeableState:` on a texture: the answer as Metal's raw state, 0 where it fails. Bit 8 is set where the texture's contents
+/// were discarded and placing it again failed: the answer's low byte is still Empty, and the reason is the last error.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_set_purgeable_state(texture: *const NmbTexture, state: u64) -> u64 {
     guard(0, || {
         let state = PurgeableState::from_raw(state).map_err(e("purgeable state"))?;
-        Ok(get(texture)?.0.set_purgeable_state(state).map_err(e("purgeable state"))?.raw())
+        get(texture)?.0.set_state(state)
     })
 }
 
@@ -1183,7 +1419,7 @@ pub extern "C" fn nmb_texture_set_purgeable_state(texture: *const NmbTexture, st
 pub extern "C" fn nmb_buffer_set_purgeable_state(buffer: *const NmbBuffer, state: u64) -> u64 {
     guard(0, || {
         let state = PurgeableState::from_raw(state).map_err(e("purgeable state"))?;
-        Ok(get(buffer)?.0.set_purgeable_state(state).map_err(e("purgeable state"))?.raw())
+        get(buffer)?.0.set_state(state)
     })
 }
 
@@ -1193,9 +1429,17 @@ pub extern "C" fn nmb_texture_release(texture: *mut NmbTexture) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_set_surface_seed(texture: *const NmbTexture, seed: u32) {
+    let _ = guard((), || {
+        get(texture)?.0.slot()?.set_surface_seed(seed);
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_describe(texture: *const NmbTexture, out: *mut NmbTextureDescriptor) {
     guard((), || {
-        let t = &get(texture)?.0;
+        let t = get(texture)?.0.slot()?;
         let out = get_mut(out)?;
         *out = NmbTextureDescriptor {
             kind: t.texture_type().as_raw() as u64,
@@ -1212,6 +1456,7 @@ pub extern "C" fn nmb_texture_describe(texture: *const NmbTexture, out: *mut Nmb
             framebuffer_only: u64::from(t.framebuffer_only()),
             is_drawable: u64::from(t.is_drawable()),
             swizzle: swizzle_packed(t.swizzle()),
+            allow_gpu_optimized_contents: u64::from(t.allow_gpu_optimized_contents()),
         };
         Ok(())
     })
@@ -1223,16 +1468,16 @@ fn region(r: *const u64) -> Result<Region, String> {
     }
     // SAFETY: the header's six words.
     let r = unsafe { std::slice::from_raw_parts(r, 6) };
-    Ok(Region::new_3d(r[0], r[1], r[2], r[3], r[4], r[5]))
+    Ok(Region { origin: [narrow(r[0])?, narrow(r[1])?, narrow(r[2])?], size: [narrow(r[3])?, narrow(r[4])?, narrow(r[5])?] })
 }
 
-fn triple(v: *const u64) -> Result<[u64; 3], String> {
+fn triple(v: *const u64) -> Result<[u32; 3], String> {
     if v.is_null() {
         return Err("null origin or size".into());
     }
     // SAFETY: the header's three words.
     let v = unsafe { std::slice::from_raw_parts(v, 3) };
-    Ok([v[0], v[1], v[2]])
+    Ok([narrow(v[0])?, narrow(v[1])?, narrow(v[2])?])
 }
 
 /// # Safety
@@ -1245,8 +1490,8 @@ pub unsafe extern "C" fn nmb_texture_replace(texture: *mut NmbTexture, region_wo
             return Err("null bytes".into());
         }
         // SAFETY: the caller's contract.
-        let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length as usize) };
-        get(texture)?.0.replace_region(region(region_words)?, level, slice, bytes, bytes_per_row, bytes_per_image)
+        let bytes = unsafe { metal2vulkan_runtime::HostBytes::from_raw(bytes.cast(), usize::try_from(length).map_err(e("texture byte count"))?) };
+        get(texture)?.0.live()?.replace_region(region(region_words)?, narrow(level)?, narrow(slice)?, bytes, bytes_per_row, bytes_per_image)
             .map_err(e("replace region"))?;
         Ok(true)
     })
@@ -1263,7 +1508,9 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(texture: *const NmbTexture, bytes
         }
         // SAFETY: the caller's contract.
         let bytes = unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, length as usize) };
-        get(texture)?.0.get_bytes(bytes, bytes_per_row, bytes_per_image, region(region_words)?, level, slice)
+        let texture = get(texture)?.0.live()?;
+        texture.refresh_ycbcr_for_use(0)?;
+        texture.get_bytes(bytes, bytes_per_row, bytes_per_image, region(region_words)?, narrow(level)?, narrow(slice)?)
             .map_err(e("get bytes"))?;
         Ok(true)
     })
@@ -1279,16 +1526,16 @@ pub struct NmbFunction(Function);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nmb_library_new(device: *mut NmbDevice, bytes: *const c_void, length: usize, air: bool) -> *mut NmbLibrary {
     guard(std::ptr::null_mut(), || {
-        let device = &get(device)?.0;
+        get(device)?;
         if bytes.is_null() || length == 0 {
             return Err("no library bytes".into());
         }
         // SAFETY: the caller's contract.
         let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) };
         let library = if air {
-            device.new_library_with_compile_library(metal2vulkan::library::Library::from_air(bytes).map_err(e("AIR"))?)
+            Library::from_air(bytes).map_err(e("AIR"))?
         } else {
-            device.new_library_with_data(crate::air_slice(bytes).ok_or("metallib without an AIR64 slice")?).map_err(e("metallib"))?
+            Library::from_metallib(crate::air_slice(bytes).ok_or("metallib without an AIR64 slice")?).map_err(e("metallib"))?
         };
         let names = library.function_names();
         Ok(boxed(NmbLibrary(library, names)))
@@ -1423,14 +1670,28 @@ fn constant_bytes(raw: u32) -> usize {
     (raw - first + 1) as usize * scalar
 }
 
-/// The library's function `name` with every function constant it declares set to zero (false for a bool), for shader priming: a
-/// function whose code uses a constant's value is otherwise refused (`NeedsInput(FunctionConstant)`), and this variant still takes its
-/// module through decoding, translation and the driver. Null when a constant's type takes no value.
+/// Specialize every declared constant to zero for shader priming.
 ///
 /// # Safety
 /// `name` is a C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nmb_function_new_zero_constants(library: *mut NmbLibrary, name: *const c_char) -> *mut NmbFunction {
+    // SAFETY: The caller supplies the C string.
+    unsafe { specialize_prime_function(library, name, false, u32::MAX) }
+}
+
+/// Specialize required constants and leave optional values undefined.
+/// `one_index` is `u32::MAX` for all-zero specialization.
+///
+/// # Safety
+/// `name` is a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_function_new_required_constants(library: *mut NmbLibrary, name: *const c_char, one_index: u32) -> *mut NmbFunction {
+    // SAFETY: The caller supplies the C string.
+    unsafe { specialize_prime_function(library, name, true, one_index) }
+}
+
+unsafe fn specialize_prime_function(library: *mut NmbLibrary, name: *const c_char, required_only: bool, one_index: u32) -> *mut NmbFunction {
     guard(std::ptr::null_mut(), || {
         if name.is_null() {
             return Err("null function name".into());
@@ -1440,13 +1701,29 @@ pub unsafe extern "C" fn nmb_function_new_zero_constants(library: *mut NmbLibrar
         let library = &get(library)?.0;
         let generic = library.new_function_with_name(name).map_err(e("function"))?;
         let mut values = FunctionConstantValues::defaults();
+        let mut selected = one_index == u32::MAX;
         for (key, constant) in generic.function_constants_dictionary().map_err(e("function constants"))? {
+            if required_only && !constant.is_required() {
+                continue;
+            }
             let ty = constant.data_type();
             let bytes = constant_bytes(ty.as_raw());
             if bytes == 0 {
                 return Err(format!("function constant {key} of type {}", ty.as_raw()));
             }
-            values.by_index.insert(constant.index(), FunctionConstantValue::new(ty, vec![0; bytes]));
+            let mut value = vec![0; bytes];
+            if one_index != u32::MAX && constant.index() == one_index {
+                if !required_only || !constant.is_required() ||
+                    !matches!(ty.as_raw(), 29 | 33 | 37 | 41 | 45 | 49 | 81 | 85) {
+                    return Err("priming may set one only for a required scalar integer".into());
+                }
+                value[0] = 1;
+                selected = true;
+            }
+            values.by_index.insert(constant.index(), FunctionConstantValue::new(ty, value));
+        }
+        if !selected {
+            return Err("priming constant index was not found".into());
         }
         let function = library.new_function_with_name_constant_values(name, &values).map_err(e("zero-specialized function"))?;
         Ok(boxed(NmbFunction(function)))
@@ -1461,6 +1738,28 @@ pub extern "C" fn nmb_function_release(function: *mut NmbFunction) {
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_function_type(function: *const NmbFunction) -> u64 {
     guard(0, || Ok(get(function)?.0.function_type().map_err(e("function type"))?.as_raw() as u64))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_function_attribute_count(function: *const NmbFunction) -> i32 {
+    guard(-1, || Ok(get(function)?.0.stage_input_attributes().map_err(e("function attributes"))?.map_or(0, |a| a.len() as i32)))
+}
+
+/// # Safety
+/// `name` has `capacity` writable bytes and `facts` holds five writable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_function_attribute_at(function: *const NmbFunction, at: u32, name: *mut c_char,
+                                                capacity: usize, facts: *mut u64) -> usize {
+    guard(0, || {
+        let attributes = get(function)?.0.stage_input_attributes().map_err(e("function attributes"))?.unwrap_or_default();
+        let a = attributes.get(at as usize).ok_or("function attribute index")?;
+        if facts.is_null() { return Err("null attribute facts".into()); }
+        let values = [a.attribute_index() as u64, a.attribute_type().as_raw() as u64, a.is_active() as u64,
+                      a.is_patch_data() as u64, a.is_patch_control_point_data() as u64];
+        // SAFETY: the caller supplies five writable words.
+        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), facts, values.len()); }
+        Ok(copy_out(a.name(), name, capacity))
+    })
 }
 
 /// `patchType`: 0 (none) for a function other than a post-tessellation vertex function.
@@ -1479,7 +1778,7 @@ pub extern "C" fn nmb_function_patch_control_point_count(function: *const NmbFun
 
 pub struct NmbComputePipeline(ComputePipelineState);
 pub struct NmbRenderPipeline(RenderPipelineState);
-pub struct NmbSampler(SamplerState);
+pub struct NmbSampler(SamplerState, Arc<Ownership>);
 pub struct NmbDepthStencil(DepthStencilState);
 
 #[unsafe(no_mangle)]
@@ -1495,7 +1794,10 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new_with_options(device: *mut NmbD
                                                               options: *const NmbPipelineOptions) -> *mut NmbComputePipeline {
     guard(std::ptr::null_mut(), || {
         let resolved = unsafe { pipeline_options(options)? };
-        let state = get(device)?.0.new_compute_pipeline_state_with_function(&get(function)?.0, &resolved);
+        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(get(function)?.0.function_descriptor()));
+        let device = &get(device)?.0;
+        resolved.check_compute(device, &descriptor)?;
+        let state = crate::pipelines::compute(device, &descriptor);
         Ok(boxed(NmbComputePipeline(state.map_err(e("compute pipeline"))?)))
     })
 }
@@ -1555,7 +1857,10 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new_with_descriptor(device: *mut N
                                                                  options: *const NmbPipelineOptions) -> *mut NmbComputePipeline {
     guard(std::ptr::null_mut(), || {
         let resolved = unsafe { pipeline_options(options)? };
-        let state = get(device)?.0.new_compute_pipeline_state(&compute_descriptor(descriptor)?, &resolved).map_err(e("compute pipeline"))?;
+        let device = &get(device)?.0;
+        let descriptor = compute_descriptor(descriptor)?;
+        resolved.check_compute(device, &descriptor)?;
+        let state = crate::pipelines::compute(device, &descriptor)?;
         Ok(boxed(NmbComputePipeline(state)))
     })
 }
@@ -1661,7 +1966,7 @@ pub struct NmbPipelineOptions {
 unsafe fn pipeline_options(options: *const NmbPipelineOptions) -> Result<PipelineOptions, String> {
     let mut resolved = PipelineOptions::default();
     if let Some(options) = unsafe { options.as_ref() } {
-        resolved.options = PipelineOption::from_raw(options.flags);
+        resolved.flags = options.flags;
         if options.archive_count > 0 {
             if options.archives.is_null() || options.archive_count > isize::MAX as usize / std::mem::size_of::<*mut NmbBinaryArchive>() {
                 return Err("invalid binary archive array".into());
@@ -1683,7 +1988,9 @@ pub unsafe extern "C" fn nmb_render_pipeline_new_with_options(device: *mut NmbDe
     guard(std::ptr::null_mut(), || {
         let device = &get(device)?.0;
         let resolved = unsafe { pipeline_options(options)? };
-        let state = device.new_render_pipeline_state(&render_descriptor(descriptor)?, &resolved).map_err(e("render pipeline"))?;
+        let descriptor = render_descriptor(descriptor)?;
+        resolved.check_render(device, &descriptor)?;
+        let state = crate::pipelines::render(device, &descriptor)?;
         Ok(boxed(NmbRenderPipeline(state)))
     })
 }
@@ -1756,6 +2063,101 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
             out.tessellation = Some(tessellation);
         }
         Ok(out)
+}
+
+/// `MTLTileRenderPipelineDescriptor`: the tile function, the colour attachment formats (0 for none), the sample count, whether
+/// the threadgroup is the tile, the threadgroup limit (0 for the pipeline's own) and the buffers' mutability.
+#[repr(C)]
+pub struct NmbTilePipelineDescriptor {
+    pub tile: *mut NmbFunction,
+    pub formats: [u64; 8],
+    pub samples: u64,
+    pub threadgroup_matches_tile: u64,
+    pub max_threads: u64,
+    pub max_call_stack_depth: u64,
+    pub adding_binary_functions: u64,
+    pub mutability: [u64; 31],
+    pub linked: *const *mut NmbFunction,
+    pub linked_count: u64,
+    pub private_linked: *const *mut NmbFunction,
+    pub private_linked_count: u64,
+}
+
+fn tile_descriptor(descriptor: *const NmbTilePipelineDescriptor) -> Result<TileRenderPipelineDescriptor, String> {
+    let d = get(descriptor)?;
+    let mut linked = LinkedFunctions::new();
+    linked.functions = linked_list(d.linked, d.linked_count)?;
+    linked.private_functions = linked_list(d.private_linked, d.private_linked_count)?;
+    let tile = get(d.tile)?.0.function_descriptor().with_linked(linked);
+    let mut out = TileRenderPipelineDescriptor::new(StageSource::Function(tile));
+    for (index, &format) in d.formats.iter().enumerate() {
+        out.color_attachment_formats[index] = optional_format(format)?;
+    }
+    out.raster_sample_count = u32::try_from(d.samples.max(1)).map_err(e("tile sample count"))?;
+    out.threadgroup_size_matches_tile_size = d.threadgroup_matches_tile != 0;
+    out.max_total_threads_per_threadgroup = if d.max_threads == 0 { None } else { Some(u32::try_from(d.max_threads).map_err(e("tile max threads"))?) };
+    out.max_call_stack_depth = u32::try_from(d.max_call_stack_depth.max(1)).map_err(e("tile stack depth"))?;
+    out.support_adding_binary_functions = d.adding_binary_functions != 0;
+    for (index, &mutability) in d.mutability.iter().enumerate() {
+        if mutability != 0 {
+            out.buffers.insert(index as u32, raw::<metal2vulkan::metal::Mutability>(mutability, "buffer mutability")?);
+        }
+    }
+    Ok(out)
+}
+
+/// `newRenderPipelineStateWithTileDescriptor:options:reflection:error:` without reflection: a render pipeline state whose
+/// tile function a render encoder dispatches per tile.
+///
+/// # Safety
+/// `options` is null or a valid record with a counted array of live archive handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_tile_pipeline_new(device: *mut NmbDevice, descriptor: *const NmbTilePipelineDescriptor,
+                                              options: *const NmbPipelineOptions) -> *mut NmbRenderPipeline {
+    guard(std::ptr::null_mut(), || {
+        get(device)?;
+        unsafe { pipeline_options(options)?; }
+        tile_descriptor(descriptor)?;
+        Err("upstream runtime-v2 does not implement tile pipeline states".into())
+    })
+}
+
+/// `tileWidth` and `tileHeight` of the encoder's pass, into the caller's two words.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_tile_size(encoder: *mut NmbEncoder, out: *mut u64) -> bool {
+    guard(false, || {
+        render(encoder)?;
+        if out.is_null() { return Err("null tile size".into()); }
+        Err("upstream runtime-v2 does not implement tile render encoders".into())
+    })
+}
+
+/// `dispatchThreadsPerTile:`: `threads` is width, height, depth.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_dispatch_threads_per_tile(encoder: *mut NmbEncoder, threads: *const u64) -> bool {
+    guard(false, || {
+        render(encoder)?; triple(threads)?;
+        Err("upstream runtime-v2 does not implement tile dispatch".into())
+    })
+}
+
+/// `dispatchThreadsPerTile:inRegion:`: `region` is the header's six words.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_dispatch_threads_per_tile_in_region(encoder: *mut NmbEncoder, threads: *const u64, region_words: *const u64)
+                                                                 -> bool {
+    guard(false, || {
+        render(encoder)?; triple(threads)?; region(region_words)?;
+        Err("upstream runtime-v2 does not implement regional tile dispatch".into())
+    })
+}
+
+/// `setThreadgroupMemoryLength:offset:atIndex:` of a render encoder (the tile stage's threadgroup memory).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_threadgroup_memory_length(encoder: *mut NmbEncoder, length: u64, offset: u64, index: u32) -> bool {
+    guard(false, || {
+        render(encoder)?;
+        Err(format!("upstream runtime-v2 does not implement tile threadgroup memory: length={length} offset={offset} index={index}"))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1955,7 +2357,8 @@ pub unsafe extern "C" fn nmb_binary_archive_new(device: *mut NmbDevice, path: *c
     guard(std::ptr::null_mut(), || {
         // SAFETY: the caller's contract.
         let url = (!path.is_null()).then(|| PathBuf::from(unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned()));
-        let archive = get(device)?.0.new_binary_archive(&BinaryArchiveDescriptor::new(url)).map_err(e("binary archive"))?;
+        let device = get(device)?;
+        let archive = BinaryArchive::new(&device.0, &device.1, url.as_deref())?;
         Ok(boxed(NmbBinaryArchive(archive)))
     })
 }
@@ -2022,13 +2425,34 @@ pub struct NmbSamplerDescriptor {
     pub lod_max: f32,
 }
 
+/// Turnip has no VK_EXT_filter_cubic and supportsFloat16BCubicFiltering is false;
+/// map cubic sampler requests to linear so CoreImage/Dock clients never abort on nil samplers.
+fn resolve_sampler_filter(filter: SamplerMinMagFilter) -> SamplerMinMagFilter {
+    match filter {
+        SamplerMinMagFilter::Cubic => SamplerMinMagFilter::Linear,
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod sampler_filter_tests {
+    use super::*;
+
+    #[test]
+    fn cubic_sampler_filter_falls_back_to_linear() {
+        assert_eq!(resolve_sampler_filter(SamplerMinMagFilter::Nearest), SamplerMinMagFilter::Nearest);
+        assert_eq!(resolve_sampler_filter(SamplerMinMagFilter::Linear), SamplerMinMagFilter::Linear);
+        assert_eq!(resolve_sampler_filter(SamplerMinMagFilter::Cubic), SamplerMinMagFilter::Linear);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_sampler_new(device: *mut NmbDevice, descriptor: *const NmbSamplerDescriptor) -> *mut NmbSampler {
     guard(std::ptr::null_mut(), || {
         let d = get(descriptor)?;
         let mut out = SamplerDescriptor::new();
-        out.min_filter = raw::<SamplerMinMagFilter>(d.min_filter, "min filter")?;
-        out.mag_filter = raw::<SamplerMinMagFilter>(d.mag_filter, "mag filter")?;
+        out.min_filter = resolve_sampler_filter(raw::<SamplerMinMagFilter>(d.min_filter, "min filter")?);
+        out.mag_filter = resolve_sampler_filter(raw::<SamplerMinMagFilter>(d.mag_filter, "mag filter")?);
         out.mip_filter = raw::<SamplerMipFilter>(d.mip_filter, "mip filter")?;
         out.s_address_mode = raw::<SamplerAddressMode>(d.s_address, "address mode")?;
         out.t_address_mode = raw::<SamplerAddressMode>(d.t_address, "address mode")?;
@@ -2040,7 +2464,9 @@ pub extern "C" fn nmb_sampler_new(device: *mut NmbDevice, descriptor: *const Nmb
         out.lod_average = d.lod_average != 0;
         out.lod_min_clamp = d.lod_min;
         out.lod_max_clamp = d.lod_max;
-        Ok(boxed(NmbSampler(get(device)?.0.new_sampler_state(&out).map_err(e("sampler"))?)))
+        let device = &get(device)?.0;
+        let index = crate::ownership::reserve(device, metal2vulkan_runtime::IndexClass::Sampler)?;
+        Ok(boxed(NmbSampler(device.new_sampler_state(&out, index.index()).map_err(e("sampler"))?, Ownership::new(vec![index.owner()]))))
     })
 }
 
@@ -2087,7 +2513,7 @@ pub extern "C" fn nmb_depth_stencil_new(device: *mut NmbDevice, descriptor: *con
         out.depth_write_enabled = d.write != 0;
         out.front_face_stencil = stencil(&d.front)?;
         out.back_face_stencil = stencil(&d.back)?;
-        Ok(boxed(NmbDepthStencil(get(device)?.0.new_depth_stencil_state(&out).map_err(e("depth/stencil state"))?)))
+        Ok(boxed(NmbDepthStencil(get(device)?.0.new_depth_stencil_state(&out))))
     })
 }
 
@@ -2099,11 +2525,12 @@ pub extern "C" fn nmb_depth_stencil_release(state: *mut NmbDepthStencil) {
 // ---- queues and command buffers ----
 
 pub struct NmbQueue(CommandQueue);
-pub struct NmbCommandBuffer(CommandBuffer);
+pub struct NmbCommandBuffer(CommandBuffer, Device, u64, Arc<Mutex<Vec<Owner>>>, CommandQueue, Mutex<Option<Arc<crate::completion::Completion>>>);
+static COMMAND_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_queue_new(device: *mut NmbDevice) -> *mut NmbQueue {
-    guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue().map_err(e("queue"))?))))
+    guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue(64).map_err(e("queue"))?))))
 }
 
 #[unsafe(no_mangle)]
@@ -2113,7 +2540,15 @@ pub extern "C" fn nmb_queue_release(queue: *mut NmbQueue) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_new(queue: *mut NmbQueue) -> *mut NmbCommandBuffer {
-    guard(std::ptr::null_mut(), || Ok(boxed(NmbCommandBuffer(get(queue)?.0.command_buffer().map_err(e("command buffer"))?))))
+    guard(std::ptr::null_mut(), || {
+        let queue = &get(queue)?.0;
+        let command = queue.command_buffer().map_err(e("command buffer"))?;
+        let owners = Arc::new(Mutex::new(Vec::<Owner>::new()));
+        let held = owners.clone();
+        command.add_completed_handler(move |_| held.lock().unwrap_or_else(|e| e.into_inner()).clear()).map_err(e("resource retirement"))?;
+        Ok(boxed(NmbCommandBuffer(command, queue.device().clone(),
+            COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), owners, queue.clone(), Mutex::new(None))))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2124,16 +2559,16 @@ pub extern "C" fn nmb_command_buffer_release(command_buffer: *mut NmbCommandBuff
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_uses_buffer(command_buffer: *const NmbCommandBuffer, buffer: *const NmbBuffer) -> i32 {
     guard(-1, || {
-        let used = get(command_buffer)?.0.used_resources();
-        Ok(i32::from(used.references_resource(get(buffer)?.0.as_resource())))
+        get(command_buffer)?; get(buffer)?;
+        Err("runtime-v2 exposes no resource-overlap query; dependency remains unknown".into())
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_uses_texture(command_buffer: *const NmbCommandBuffer, texture: *const NmbTexture) -> i32 {
     guard(-1, || {
-        let used = get(command_buffer)?.0.used_resources();
-        Ok(i32::from(used.references_resource(get(texture)?.0.as_resource())))
+        get(command_buffer)?; get(texture)?;
+        Err("runtime-v2 exposes no resource-overlap query; dependency remains unknown".into())
     })
 }
 
@@ -2147,10 +2582,13 @@ pub extern "C" fn nmb_command_buffer_on_completed(command_buffer: *mut NmbComman
     guard(false, || {
         let handler = handler.ok_or("null handler")?;
         let context = Context(context);
-        get(command_buffer)?.0.add_completed_handler(Box::new(move |_| {
+        let id = get(command_buffer)?.2;
+        get(command_buffer)?.0.add_completed_handler(move |_: &CommandBuffer| {
+            crate::trace::mark(id, 14, 0);
             let context = context;
-            handler(context.0)
-        })).map_err(e("completed handler"))?;
+            COMPLETING.with(|flag| { let previous=flag.replace(true); handler(context.0); flag.set(previous); });
+            crate::trace::mark(id, 55, 0);
+        }).map_err(e("completed handler"))?;
         Ok(true)
     })
 }
@@ -2161,10 +2599,10 @@ pub extern "C" fn nmb_command_buffer_on_scheduled(command_buffer: *mut NmbComman
     guard(false, || {
         let handler = handler.ok_or("null handler")?;
         let context = Context(context);
-        get(command_buffer)?.0.add_scheduled_handler(Box::new(move |_| {
+        get(command_buffer)?.0.add_scheduled_handler(move |_: &CommandBuffer| {
             let context = context;
-            handler(context.0)
-        })).map_err(e("scheduled handler"))?;
+            SCHEDULING.with(|flag| { let previous=flag.replace(true); handler(context.0); flag.set(previous); });
+        }).map_err(e("scheduled handler"))?;
         Ok(true)
     })
 }
@@ -2178,45 +2616,96 @@ pub extern "C" fn nmb_command_buffer_wait_scheduled(command_buffer: *mut NmbComm
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_command_buffer_commit(command_buffer: *mut NmbCommandBuffer) -> bool {
+pub extern "C" fn nmb_command_buffer_native_presentation(command_buffer: *const NmbCommandBuffer) -> bool {
     guard(false, || {
-        get(command_buffer)?.0.commit().map_err(e("commit"))?;
+        get(command_buffer)?.0.schedule_native_presentation().map_err(e("native presentation"))?;
         Ok(true)
     })
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_enqueue(command_buffer: *mut NmbCommandBuffer) -> bool {
+    guard(false, || {
+        get(command_buffer)?.0.enqueue().map_err(e("enqueue"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_commit(command_buffer: *mut NmbCommandBuffer) -> bool {
+    let began = TIMING_LOG.get().map(|_| std::time::Instant::now());
+    let result = guard(false, || {
+        // These marks describe the bridge call, not the runtime's Vulkan submission.
+        let buffer = get(command_buffer)?;
+        crate::trace::mark(buffer.2, 1, 0);
+        crate::trace::mark(buffer.2, 3, 0);
+        let mut completion = buffer.5.lock().unwrap_or_else(|e| e.into_inner());
+        if completion.is_none() { *completion = Some(crate::completion::Completion::attach(&buffer.0).map_err(e("completion handler"))?); }
+        drop(completion);
+        buffer.0.commit().map_err(e("commit"))?;
+        Ok(true)
+    });
+    if let Some(began) = began {
+        let nanos = began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        if nanos >= 8_000_000 {
+            note_encoder_timing(&format!("command_buffer={command_buffer:p} commit_us={} accepted={result}", nanos / 1000));
+        }
+    }
+    result
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_wait(command_buffer: *mut NmbCommandBuffer, timeout_ms: u64) -> i32 {
     guard(-1, || {
-        let command_buffer = &get(command_buffer)?.0;
+        let buffer = get(command_buffer)?;
+        let command_buffer = &buffer.0;
         if timeout_ms == 0 {
             command_buffer.wait_until_completed().map_err(e("wait"))?;
             return Ok(0);
         }
-        Ok(if command_buffer.wait_until_completed_for(Duration::from_millis(timeout_ms)).is_ok() { 0 } else { 1 })
+        if COMPLETING.with(|flag| flag.get()) || SCHEDULING.with(|flag| flag.get()) {
+            command_buffer.wait_until_completed().map_err(e("wait"))?;
+            return Ok(0);
+        }
+        buffer.4.send_now(command_buffer);
+        let completion = buffer.5.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("command buffer not committed")?;
+        Ok(if completion.wait(Duration::from_millis(timeout_ms)) { 0 } else { 1 })
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_status(command_buffer: *const NmbCommandBuffer) -> u64 {
     guard(5, || {
-        Ok(get(command_buffer)?.0.status().raw())
+        use metal2vulkan_runtime::CommandBufferStatus;
+        Ok(match get(command_buffer)?.0.status() {
+            CommandBufferStatus::NotEnqueued => 0,
+            CommandBufferStatus::Enqueued => 1,
+            CommandBufferStatus::Committed => 2,
+            CommandBufferStatus::Scheduled => 3,
+            CommandBufferStatus::Completed => 4,
+            CommandBufferStatus::Error => 5,
+        })
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_error(command_buffer: *const NmbCommandBuffer, out: *mut c_char, size: usize) -> usize {
     guard(0, || {
-        let cb = &get(command_buffer)?.0;
-        let description = cb.error_description().or_else(|| cb.error().map(|error| format!("{error:?}")));
+        let cb = get(command_buffer)?;
+        let loss = cb.1.loss();
+        let description = cb.0.error().map(|error| format!("{error:?}; first device loss={loss:?}"));
         Ok(description.map_or(0, |text| copy_out(&text, out, size)))
     })
 }
 
-// Preserve the runtime's distinction between Metal failures and translation refusals.
-// In particular, DeviceLost must reach clients as MTLCommandBufferErrorDeviceRemoved.
+// A device loss invalidates every command queue, including its recovery victims.
 fn metal_command_buffer_error_code(error: Option<CommandBufferError>) -> u64 {
-    error.filter(|error| error.origin() == FailureOrigin::Metal).map_or(0, |error| error.metal_code())
+    match error {
+        Some(CommandBufferError::DeviceLost { .. }) => 11,
+        Some(CommandBufferError::NotRun) => 1,
+        Some(_) => 1,
+        None => 0,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2229,11 +2718,10 @@ mod command_buffer_error_tests {
     use super::*;
 
     #[test]
-    fn metal_errors_keep_their_codes_and_runtime_refusals_keep_their_domain() {
-        assert_eq!(metal_command_buffer_error_code(Some(CommandBufferError::DeviceLost)), 11);
-        assert_eq!(metal_command_buffer_error_code(Some(CommandBufferError::PageFault)), 3);
-        assert_eq!(metal_command_buffer_error_code(Some(CommandBufferError::OutOfMemory)), 8);
-        assert_eq!(metal_command_buffer_error_code(Some(CommandBufferError::Refused)), 0);
+    fn device_loss_and_abandoned_work_keep_distinct_codes() {
+        assert_eq!(metal_command_buffer_error_code(Some(CommandBufferError::DeviceLost { in_flight: true })), 11);
+        assert_eq!(metal_command_buffer_error_code(Some(CommandBufferError::DeviceLost { in_flight: false })), 11);
+        assert_eq!(metal_command_buffer_error_code(Some(CommandBufferError::NotRun)), 1);
         assert_eq!(metal_command_buffer_error_code(None), 0);
     }
 }
@@ -2243,7 +2731,7 @@ pub extern "C" fn nmb_command_buffer_gpu_time(command_buffer: *const NmbCommandB
     guard(0.0, || {
         let command_buffer = &get(command_buffer)?.0;
         let time = if end { command_buffer.gpu_end_time() } else { command_buffer.gpu_start_time() };
-        time.map_err(e("GPU time"))
+        Ok(time as f64 / 1_000_000_000.0)
     })
 }
 
@@ -2256,10 +2744,10 @@ pub enum NmbEvent {
 pub struct NmbFence(Fence);
 
 impl NmbEvent {
-    fn as_ref(&self) -> EventRef<'_> {
+    fn as_ref(&self) -> &Event {
         match self {
-            NmbEvent::Event(e) => EventRef::Event(e),
-            NmbEvent::Shared(s) => EventRef::Shared(s),
+            NmbEvent::Event(e) => e,
+            NmbEvent::Shared(s) => s.as_event(),
         }
     }
 }
@@ -2269,13 +2757,6 @@ fn shared<'a>(event: *const NmbEvent) -> Result<&'a SharedEvent, String> {
         NmbEvent::Shared(s) => Ok(s),
         NmbEvent::Event(_) => Err("not a shared event".into()),
     }
-}
-
-/// One listener thread for every notification of this process (Metal's listener only names the queue a block runs on; the frontend
-/// forwards to it).
-fn listener() -> Result<&'static SharedEventListener, String> {
-    static LISTENER: std::sync::OnceLock<Result<SharedEventListener, String>> = std::sync::OnceLock::new();
-    LISTENER.get_or_init(|| Ok(SharedEventListener::new())).as_ref().map_err(|why: &String| why.clone())
 }
 
 #[unsafe(no_mangle)]
@@ -2310,7 +2791,7 @@ pub extern "C" fn nmb_shared_event_set_value(event: *mut NmbEvent, value: u64) -
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_shared_event_wait(event: *mut NmbEvent, value: u64, timeout_ms: u64) -> bool {
-    guard(false, || Ok(shared(event)?.wait_until_signaled_value(value, Duration::from_millis(timeout_ms))))
+    guard(false, || shared(event)?.wait_until_signaled_value(value, Duration::from_millis(timeout_ms)).map_err(e("shared event wait")))
 }
 
 #[unsafe(no_mangle)]
@@ -2319,10 +2800,12 @@ pub extern "C" fn nmb_shared_event_notify(event: *mut NmbEvent, value: u64, hand
     guard(false, || {
         let handler = handler.ok_or("null handler")?;
         let context = Context(context);
-        shared(event)?.notify_listener(listener()?, value, Box::new(move |_, reached| {
+        // The runtime completion thread detects the value; the frontend dispatches
+        // the notification to the caller's Metal listener queue.
+        shared(event)?.notify_listener(value, move |reached| {
             let context = context;
             handler(context.0, reached)
-        }));
+        }).map_err(e("shared event notification"))?;
         Ok(true)
     })
 }
@@ -2357,10 +2840,13 @@ pub extern "C" fn nmb_fence_release(fence: *mut NmbFence) {
 pub extern "C" fn nmb_encoder_update_fence(encoder: *mut NmbEncoder, fence: *mut NmbFence, stages: u64) -> bool {
     guard(false, || {
         let fence = &get(fence)?.0;
-        match get_mut(encoder)? {
-            NmbEncoder::Compute(c) => c.update_fence(fence),
-            NmbEncoder::Blit(b) => b.update_fence(fence),
-            NmbEncoder::Render(r) => r.update_fence(fence, raw::<RenderStages>(stages, "render stages")?),
+        match &mut get_mut(encoder)?.kind {
+            NmbEncoderKind::Compute(c) => c.update_fence(fence),
+            NmbEncoderKind::Blit(b) => b.update_fence(fence),
+            NmbEncoderKind::Render(r) => {
+                raw::<RenderStages>(stages, "render stages")?;
+                r.update_fence(fence)
+            },
         }
         .map_err(e("update fence"))?;
         Ok(true)
@@ -2371,10 +2857,13 @@ pub extern "C" fn nmb_encoder_update_fence(encoder: *mut NmbEncoder, fence: *mut
 pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut NmbFence, stages: u64) -> bool {
     guard(false, || {
         let fence = &get(fence)?.0;
-        match get_mut(encoder)? {
-            NmbEncoder::Compute(c) => c.wait_for_fence(fence),
-            NmbEncoder::Blit(b) => b.wait_for_fence(fence),
-            NmbEncoder::Render(r) => r.wait_for_fence(fence, raw::<RenderStages>(stages, "render stages")?),
+        match &mut get_mut(encoder)?.kind {
+            NmbEncoderKind::Compute(c) => c.wait_for_fence(fence),
+            NmbEncoderKind::Blit(b) => b.wait_for_fence(fence),
+            NmbEncoderKind::Render(r) => {
+                raw::<RenderStages>(stages, "render stages")?;
+                r.wait_for_fence(fence)
+            },
         }
         .map_err(e("wait for fence"))?;
         Ok(true)
@@ -2383,7 +2872,12 @@ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut N
 
 // ---- encoders ----
 
-pub enum NmbEncoder {
+pub struct NmbEncoder {
+    command_buffer_id: u64,
+    kind: NmbEncoderKind,
+}
+
+enum NmbEncoderKind {
     Compute(ComputeCommandEncoder),
     Render(RenderCommandEncoder),
     Blit(BlitCommandEncoder),
@@ -2391,14 +2885,34 @@ pub enum NmbEncoder {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_compute_encoder_new(command_buffer: *mut NmbCommandBuffer) -> *mut NmbEncoder {
+    nmb_compute_encoder_with_dispatch(command_buffer, 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbCommandBuffer, dispatch: u64) -> *mut NmbEncoder {
     guard(std::ptr::null_mut(), || {
-        Ok(boxed(NmbEncoder::Compute(get(command_buffer)?.0.compute_command_encoder().map_err(e("compute encoder"))?)))
+        let dispatch = match dispatch {
+            0 => metal2vulkan_runtime::DispatchType::Serial,
+            1 => metal2vulkan_runtime::DispatchType::Concurrent,
+            _ => return Err("invalid compute dispatch type".into()),
+        };
+        let cb = get(command_buffer)?;
+        Ok(boxed(NmbEncoder {
+            command_buffer_id: cb.2,
+            kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
+        }))
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_blit_encoder_new(command_buffer: *mut NmbCommandBuffer) -> *mut NmbEncoder {
-    guard(std::ptr::null_mut(), || Ok(boxed(NmbEncoder::Blit(get(command_buffer)?.0.blit_command_encoder().map_err(e("blit encoder"))?))))
+    guard(std::ptr::null_mut(), || {
+        let cb = get(command_buffer)?;
+        Ok(boxed(NmbEncoder {
+            command_buffer_id: cb.2,
+            kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
+        }))
+    })
 }
 
 #[repr(C)]
@@ -2427,10 +2941,15 @@ pub struct NmbRenderPassDescriptor {
     pub array_length: u64,
     pub samples: u64,
     pub visibility: *const NmbBuffer,
+    /// `tileWidth`, `tileHeight`, `imageblockSampleLength` and `threadgroupMemoryLength` of the pass (0 for Metal's defaults).
+    pub tile_width: u64,
+    pub tile_height: u64,
+    pub imageblock_sample_length: u64,
+    pub threadgroup_memory_length: u64,
 }
 
-fn texture_of(a: &NmbPassAttachment) -> Result<Option<Texture>, String> {
-    if a.texture.is_null() { Ok(None) } else { Ok(Some(get(a.texture)?.0.clone())) }
+fn texture_of(a: &NmbPassAttachment) -> Result<Option<metal2vulkan_runtime::Texture>, String> {
+    if a.texture.is_null() { Ok(None) } else { Ok(Some((**get(a.texture)?.0.live()?).clone())) }
 }
 
 #[unsafe(no_mangle)]
@@ -2438,55 +2957,62 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
                                          -> *mut NmbEncoder {
     guard(std::ptr::null_mut(), || {
         let d = get(descriptor)?;
-        let mut pass = RenderPassDescriptor::new();
+        let mut pass = RenderPassDescriptor::default();
         for (slot, a) in pass.color_attachments.iter_mut().zip(d.colors.iter()) {
             slot.texture = texture_of(a)?;
-            slot.resolve_texture = optional(a.resolve_texture)?.map(|t| t.0.clone());
-            slot.resolve_level = a.resolve_level;
-            slot.resolve_slice = a.resolve_slice;
-            slot.resolve_depth_plane = a.resolve_depth_plane;
-            slot.level = a.level;
-            slot.slice = a.slice;
-            slot.depth_plane = a.depth_plane;
+            slot.resolve_texture = optional(a.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
+            slot.resolve_level = narrow(a.resolve_level)?;
+            slot.resolve_slice = narrow(a.resolve_slice)?;
+            slot.resolve_depth_plane = narrow(a.resolve_depth_plane)?;
+            slot.level = narrow(a.level)?;
+            slot.slice = narrow(a.slice)?;
+            slot.depth_plane = narrow(a.depth_plane)?;
             slot.load_action = LoadAction::from_raw(a.load).map_err(e("load action"))?;
             slot.store_action = StoreAction::from_raw(a.store).map_err(e("store action"))?;
             slot.clear_color = ClearColor::new(a.clear[0], a.clear[1], a.clear[2], a.clear[3]);
         }
         let depth = &mut pass.depth_attachment;
         depth.texture = texture_of(&d.depth)?;
-        depth.resolve_texture = optional(d.depth.resolve_texture)?.map(|t| t.0.clone());
-        depth.resolve_level = d.depth.resolve_level;
-        depth.resolve_slice = d.depth.resolve_slice;
-        depth.resolve_depth_plane = d.depth.resolve_depth_plane;
+        depth.resolve_texture = optional(d.depth.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
+        depth.resolve_level = narrow(d.depth.resolve_level)?;
+        depth.resolve_slice = narrow(d.depth.resolve_slice)?;
+        depth.resolve_depth_plane = narrow(d.depth.resolve_depth_plane)?;
         depth.depth_resolve_filter = MultisampleDepthResolveFilter::from_raw(d.depth.resolve_filter).map_err(e("depth resolve filter"))?;
-        depth.level = d.depth.level;
-        depth.slice = d.depth.slice;
-        depth.depth_plane = d.depth.depth_plane;
+        depth.level = narrow(d.depth.level)?;
+        depth.slice = narrow(d.depth.slice)?;
+        if d.depth.depth_plane != 0 && depth.texture.as_ref().is_some_and(|texture| texture.descriptor().texture_type == TextureType::Type3D) { return Err("upstream runtime does not render into a 3D depth plane".into()); }
         depth.load_action = LoadAction::from_raw(d.depth.load).map_err(e("load action"))?;
         depth.store_action = StoreAction::from_raw(d.depth.store).map_err(e("store action"))?;
         depth.clear_depth = d.depth.clear[0];
         let stencil = &mut pass.stencil_attachment;
         stencil.texture = texture_of(&d.stencil)?;
-        stencil.resolve_texture = optional(d.stencil.resolve_texture)?.map(|t| t.0.clone());
-        stencil.resolve_level = d.stencil.resolve_level;
-        stencil.resolve_slice = d.stencil.resolve_slice;
-        stencil.resolve_depth_plane = d.stencil.resolve_depth_plane;
+        stencil.resolve_texture = optional(d.stencil.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
+        stencil.resolve_level = narrow(d.stencil.resolve_level)?;
+        stencil.resolve_slice = narrow(d.stencil.resolve_slice)?;
+        stencil.resolve_depth_plane = narrow(d.stencil.resolve_depth_plane)?;
         stencil.stencil_resolve_filter = MultisampleStencilResolveFilter::from_raw(d.stencil.resolve_filter).map_err(e("stencil resolve filter"))?;
-        stencil.level = d.stencil.level;
-        stencil.slice = d.stencil.slice;
-        stencil.depth_plane = d.stencil.depth_plane;
+        stencil.level = narrow(d.stencil.level)?;
+        stencil.slice = narrow(d.stencil.slice)?;
+        if d.stencil.depth_plane != 0 && stencil.texture.as_ref().is_some_and(|texture| texture.descriptor().texture_type == TextureType::Type3D) { return Err("upstream runtime does not render into a 3D depth plane".into()); }
         stencil.load_action = LoadAction::from_raw(d.stencil.load).map_err(e("load action"))?;
         stencil.store_action = StoreAction::from_raw(d.stencil.store).map_err(e("store action"))?;
         stencil.clear_stencil = d.stencil.clear[0] as u32;
-        pass.render_target_width = d.width;
-        pass.render_target_height = d.height;
-        pass.render_target_array_length = d.array_length;
-        pass.default_raster_sample_count = d.samples;
-        if !d.visibility.is_null() {
-            pass.visibility_result_buffer = Some(get(d.visibility)?.0.clone());
+        pass.render_target_width = narrow(d.width)?;
+        pass.render_target_height = narrow(d.height)?;
+        pass.render_target_array_length = narrow(d.array_length)?;
+        pass.default_raster_sample_count = narrow(d.samples)?;
+        if d.tile_width != 0 || d.tile_height != 0 || d.imageblock_sample_length != 0 || d.threadgroup_memory_length != 0 {
+            return Err("upstream runtime does not implement tile/imageblock render-pass fields".into());
         }
-        let encoder = get(command_buffer)?.0.render_command_encoder(&pass).map_err(e("render encoder"))?;
-        Ok(boxed(NmbEncoder::Render(encoder)))
+        if !d.visibility.is_null() {
+            pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
+        }
+        let cb = get(command_buffer)?;
+        let encoder = cb.0.render_command_encoder(&pass).map_err(e("render encoder"))?;
+        Ok(boxed(NmbEncoder {
+            command_buffer_id: cb.2,
+            kind: NmbEncoderKind::Render(encoder),
+        }))
     })
 }
 
@@ -2498,12 +3024,11 @@ pub extern "C" fn nmb_encoder_end(encoder: *mut NmbEncoder) -> bool {
         }
         // SAFETY: from `boxed`; ending releases it.
         let encoder = unsafe { Box::from_raw(encoder) };
-        match *encoder {
-            NmbEncoder::Compute(c) => c.end_encoding(),
-            NmbEncoder::Render(r) => r.end_encoding(),
-            NmbEncoder::Blit(b) => b.end_encoding(),
-        }
-        .map_err(e("end encoding"))?;
+        match encoder.kind {
+            NmbEncoderKind::Compute(c) => c.end_encoding(),
+            NmbEncoderKind::Render(r) => r.end_encoding(),
+            NmbEncoderKind::Blit(b) => b.end_encoding(),
+        };
         Ok(true)
     })
 }
@@ -2514,22 +3039,22 @@ pub extern "C" fn nmb_encoder_discard(encoder: *mut NmbEncoder) {
 }
 
 fn compute<'a>(encoder: *mut NmbEncoder) -> Result<&'a mut ComputeCommandEncoder, String> {
-    match get_mut(encoder)? {
-        NmbEncoder::Compute(c) => Ok(c),
+    match &mut get_mut(encoder)?.kind {
+        NmbEncoderKind::Compute(c) => Ok(c),
         _ => Err("not a compute encoder".into()),
     }
 }
 
 fn render<'a>(encoder: *mut NmbEncoder) -> Result<&'a mut RenderCommandEncoder, String> {
-    match get_mut(encoder)? {
-        NmbEncoder::Render(r) => Ok(r),
+    match &mut get_mut(encoder)?.kind {
+        NmbEncoderKind::Render(r) => Ok(r),
         _ => Err("not a render encoder".into()),
     }
 }
 
 fn blit<'a>(encoder: *mut NmbEncoder) -> Result<&'a mut BlitCommandEncoder, String> {
-    match get_mut(encoder)? {
-        NmbEncoder::Blit(b) => Ok(b),
+    match &mut get_mut(encoder)?.kind {
+        NmbEncoderKind::Blit(b) => Ok(b),
         _ => Err("not a blit encoder".into()),
     }
 }
@@ -2538,9 +3063,100 @@ fn optional<'a, T>(handle: *const T) -> Result<Option<&'a T>, String> {
     if handle.is_null() { Ok(None) } else { get(handle).map(Some) }
 }
 
+fn resource_usage(word: u64) -> Result<Option<ResourceUsage>, String> {
+    let bits = raw::<metal2vulkan::metal::ResourceUsage>(word, "resource usage")?.as_raw();
+    Ok([(1, ResourceUsage::READ), (2, ResourceUsage::WRITE), (4, ResourceUsage::SAMPLE)]
+        .into_iter().filter_map(|(bit, usage)| (bits & bit != 0).then_some(usage))
+        .reduce(|a, b| a | b))
+}
+
+#[cfg(test)]
+mod indirect_resource_usage_tests {
+    use super::*;
+    #[test]
+    fn combined_usage_preserves_sampling_and_writes() {
+        assert_eq!(resource_usage(0).unwrap(), None);
+        assert_eq!(resource_usage(7).unwrap(), Some(ResourceUsage::READ | ResourceUsage::WRITE | ResourceUsage::SAMPLE));
+        assert_eq!(resource_usage(6).unwrap(), Some(ResourceUsage::WRITE | ResourceUsage::SAMPLE));
+    }
+    #[test]
+    fn unknown_usage_bits_are_refused() {
+        assert!(resource_usage(8).is_err());
+        assert!(resource_usage(u64::MAX).is_err());
+    }
+}
+
+/// Declare indirect resources through the runtime's hazard tracking and retirement ownership.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_encoder_use_resource(encoder: *mut NmbEncoder, buffer: *const NmbBuffer,
+                                           texture: *const NmbTexture, usage: u64, stages: u64) -> bool {
+    guard(false, || {
+        let enc = get_mut(encoder)?;
+        let buffer = optional(buffer)?.map(|b| b.0.live()).transpose()?;
+        let texture = optional(texture)?.map(|t| t.0.live()).transpose()?;
+        if let Some(ref tex) = texture {
+            tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
+        }
+        let resource = match (buffer.as_deref(), texture.as_deref()) {
+            (Some(b), None) => RuntimeResource::Buffer(b),
+            (None, Some(t)) => RuntimeResource::Texture(t),
+            _ => return Err("expected one indirect resource".into()),
+        };
+        let usage = resource_usage(usage)?;
+        match &mut enc.kind {
+            NmbEncoderKind::Compute(c) => {
+                if let Some(usage) = usage { c.use_resource(resource, usage).map_err(e("use resource"))?; }
+            },
+            NmbEncoderKind::Render(r) => {
+                raw::<RenderStages>(stages, "render stages")?;
+                if let Some(usage) = usage { r.use_resource(resource, usage).map_err(e("use resource"))?; }
+            },
+            _ => return Err("indirect resources require a compute or render encoder".into()),
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_encoder_use_heap(encoder: *mut NmbEncoder, command: *const NmbCommandBuffer,
+                                      heap: *const NmbHeap, stages: u64) -> bool {
+    guard(false, || {
+        let heap = get(heap)?.0.live()?;
+        let block = heap.block_id_on(&get(command)?.1)?;
+        match &mut get_mut(encoder)?.kind {
+            NmbEncoderKind::Compute(c) => c.use_heap(block),
+            NmbEncoderKind::Render(r) => {
+                raw::<RenderStages>(stages, "render stages")?;
+                r.use_heap(block)
+            },
+            _ => return Err("heap declarations require a compute or render encoder".into()),
+        }.map_err(e("use heap"))?;
+        Ok(true)
+    })
+}
+
+/// Both Metal barrier forms map to the upstream global encoder barrier.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_encoder_memory_barrier(encoder: *mut NmbEncoder, after: u64, before: u64) -> bool {
+    guard(false, || {
+        match &mut get_mut(encoder)?.kind {
+            NmbEncoderKind::Compute(c) => c.memory_barrier(),
+            NmbEncoderKind::Render(r) => {
+                raw::<RenderStages>(after, "render stages")?;
+                raw::<RenderStages>(before, "render stages")?;
+                r.memory_barrier().map_err(e("memory barrier"))?;
+            },
+            _ => return Err("memory barriers require a compute or render encoder".into()),
+        }
+        Ok(true)
+    })
+}
+
 const COMPUTE: u32 = 0;
 const VERTEX: u32 = 1;
 const FRAGMENT: u32 = 2;
+/// The tile stage of a render encoder (`setTileBuffer:` and its kin).
+const TILE: u32 = 3;
 
 fn bad_stage(stage: u32) -> String {
     format!("stage {stage} does not fit this encoder")
@@ -2549,11 +3165,13 @@ fn bad_stage(stage: u32) -> String {
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_encoder_set_buffer(encoder: *mut NmbEncoder, stage: u32, buffer: *mut NmbBuffer, offset: u64, index: u32) -> bool {
     guard(false, || {
-        let buffer = optional(buffer)?.map(|b| &b.0);
-        match (get_mut(encoder)?, stage) {
-            (NmbEncoder::Compute(c), COMPUTE) => c.set_buffer(buffer, offset, index),
-            (NmbEncoder::Render(r), VERTEX) => r.set_vertex_buffer(buffer, offset, index),
-            (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_buffer(buffer, offset, index),
+        let buffer = optional(buffer)?.map(|b| b.0.live()).transpose()?;
+        let buffer = buffer.as_deref().map(|buffer| &**buffer);
+        match (&mut get_mut(encoder)?.kind, stage) {
+            (NmbEncoderKind::Compute(c), COMPUTE) => c.set_buffer(buffer, offset, index),
+            (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_buffer(buffer, offset, index),
+            (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_buffer(buffer, offset, index),
+            (NmbEncoderKind::Render(_), TILE) => return Err("upstream runtime does not implement tile shaders".into()),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set buffer"))?;
@@ -2564,10 +3182,11 @@ pub extern "C" fn nmb_encoder_set_buffer(encoder: *mut NmbEncoder, stage: u32, b
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_encoder_set_buffer_offset(encoder: *mut NmbEncoder, stage: u32, offset: u64, index: u32) -> bool {
     guard(false, || {
-        match (get_mut(encoder)?, stage) {
-            (NmbEncoder::Compute(c), COMPUTE) => c.set_buffer_offset(offset, index),
-            (NmbEncoder::Render(r), VERTEX) => r.set_vertex_buffer_offset(offset, index),
-            (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_buffer_offset(offset, index),
+        match (&mut get_mut(encoder)?.kind, stage) {
+            (NmbEncoderKind::Compute(c), COMPUTE) => c.set_buffer_offset(offset, index),
+            (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_buffer_offset(offset, index),
+            (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_buffer_offset(offset, index),
+            (NmbEncoderKind::Render(_), TILE) => return Err("upstream runtime does not implement tile shaders".into()),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set buffer offset"))?;
@@ -2586,10 +3205,11 @@ pub unsafe extern "C" fn nmb_encoder_set_bytes(encoder: *mut NmbEncoder, stage: 
         }
         // SAFETY: the caller's contract.
         let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) };
-        match (get_mut(encoder)?, stage) {
-            (NmbEncoder::Compute(c), COMPUTE) => c.set_bytes(bytes, index),
-            (NmbEncoder::Render(r), VERTEX) => r.set_vertex_bytes(bytes, index),
-            (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_bytes(bytes, index),
+        match (&mut get_mut(encoder)?.kind, stage) {
+            (NmbEncoderKind::Compute(c), COMPUTE) => c.set_bytes(bytes, index),
+            (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_bytes(bytes, index),
+            (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_bytes(bytes, index),
+            (NmbEncoderKind::Render(_), TILE) => return Err("upstream runtime does not implement tile shaders".into()),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set bytes"))?;
@@ -2600,11 +3220,17 @@ pub unsafe extern "C" fn nmb_encoder_set_bytes(encoder: *mut NmbEncoder, stage: 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_encoder_set_texture(encoder: *mut NmbEncoder, stage: u32, texture: *mut NmbTexture, index: u32) -> bool {
     guard(false, || {
-        let texture = optional(texture)?.map(|t| &t.0);
-        match (get_mut(encoder)?, stage) {
-            (NmbEncoder::Compute(c), COMPUTE) => c.set_texture(texture, index),
-            (NmbEncoder::Render(r), VERTEX) => r.set_vertex_texture(texture, index),
-            (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_texture(texture, index),
+        let enc = get_mut(encoder)?;
+        let texture = optional(texture)?.map(|t| t.0.slot()).transpose()?;
+        if let Some(ref tex) = texture {
+            tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
+        }
+        let texture = texture.as_deref().map(|texture| &**texture);
+        match (&mut enc.kind, stage) {
+            (NmbEncoderKind::Compute(c), COMPUTE) => c.set_texture(texture, index),
+            (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_texture(texture, index),
+            (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_texture(texture, index),
+            (NmbEncoderKind::Render(_), TILE) => return Err("upstream runtime does not implement tile shaders".into()),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set texture"))?;
@@ -2616,10 +3242,11 @@ pub extern "C" fn nmb_encoder_set_texture(encoder: *mut NmbEncoder, stage: u32, 
 pub extern "C" fn nmb_encoder_set_sampler(encoder: *mut NmbEncoder, stage: u32, sampler: *mut NmbSampler, index: u32) -> bool {
     guard(false, || {
         let sampler = optional(sampler)?.map(|s| &s.0);
-        match (get_mut(encoder)?, stage) {
-            (NmbEncoder::Compute(c), COMPUTE) => c.set_sampler_state(sampler, index),
-            (NmbEncoder::Render(r), VERTEX) => r.set_vertex_sampler_state(sampler, index),
-            (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_sampler_state(sampler, index),
+        match (&mut get_mut(encoder)?.kind, stage) {
+            (NmbEncoderKind::Compute(c), COMPUTE) => c.set_sampler_state(sampler, index),
+            (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_sampler_state(sampler, index),
+            (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_sampler_state(sampler, index),
+            (NmbEncoderKind::Render(_), TILE) => return Err("upstream runtime does not implement tile shaders".into()),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set sampler"))?;
@@ -2647,7 +3274,6 @@ pub extern "C" fn nmb_compute_set_threadgroup_memory(encoder: *mut NmbEncoder, l
 pub extern "C" fn nmb_compute_dispatch(encoder: *mut NmbEncoder, size: *const u64, per_group: *const u64, threads: bool) -> bool {
     guard(false, || {
         let (s, g) = (triple(size)?, triple(per_group)?);
-        let (s, g) = (Size::new(s[0], s[1], s[2]), Size::new(g[0], g[1], g[2]));
         let c = compute(encoder)?;
         if threads { c.dispatch_threads(s, g) } else { c.dispatch_threadgroups(s, g) }.map_err(e("dispatch"))?;
         Ok(true)
@@ -2658,7 +3284,7 @@ pub extern "C" fn nmb_compute_dispatch(encoder: *mut NmbEncoder, size: *const u6
 pub extern "C" fn nmb_compute_dispatch_indirect(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, offset: u64, per_group: *const u64) -> bool {
     guard(false, || {
         let g = triple(per_group)?;
-        compute(encoder)?.dispatch_threadgroups_indirect(&get(buffer)?.0, offset, Size::new(g[0], g[1], g[2]))
+        compute(encoder)?.dispatch_threadgroups_with_indirect_buffer(&*get(buffer)?.0.live()?, offset, g)
             .map_err(e("indirect dispatch"))?;
         Ok(true)
     })
@@ -2688,7 +3314,7 @@ pub extern "C" fn nmb_render_set_viewport(encoder: *mut NmbEncoder, viewport: *c
         }
         // SAFETY: the header's six values.
         let v = unsafe { std::slice::from_raw_parts(viewport, 6) };
-        render(encoder)?.set_viewport(Viewport::new(v[0], v[1], v[2], v[3], v[4], v[5])).map_err(e("viewport"))?;
+        render(encoder)?.set_viewport(Viewport { origin_x: v[0], origin_y: v[1], width: v[2], height: v[3], znear: v[4], zfar: v[5] }).map_err(e("viewport"))?;
         Ok(true)
     })
 }
@@ -2701,7 +3327,7 @@ pub extern "C" fn nmb_render_set_scissor(encoder: *mut NmbEncoder, rect: *const 
         }
         // SAFETY: the header's four values.
         let r = unsafe { std::slice::from_raw_parts(rect, 4) };
-        render(encoder)?.set_scissor_rect(ScissorRect::new(r[0], r[1], r[2], r[3])).map_err(e("scissor"))?;
+        render(encoder)?.set_scissor_rect(scissor(r)?);
         Ok(true)
     })
 }
@@ -2720,7 +3346,7 @@ pub extern "C" fn nmb_render_set_raster(encoder: *mut NmbEncoder, cull_mode: u64
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_set_stencil_reference(encoder: *mut NmbEncoder, front: u32, back: u32) -> bool {
     guard(false, || {
-        render(encoder)?.set_stencil_reference_values(front, back);
+        render(encoder)?.set_stencil_front_back_reference_value(front, back);
         Ok(true)
     })
 }
@@ -2728,7 +3354,7 @@ pub extern "C" fn nmb_render_set_stencil_reference(encoder: *mut NmbEncoder, fro
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_set_depth_bias(encoder: *mut NmbEncoder, bias: f32, slope_scale: f32, clamp: f32) -> bool {
     guard(false, || {
-        render(encoder)?.set_depth_bias(bias, slope_scale, clamp).map_err(e("depth bias"))?;
+        render(encoder)?.set_depth_bias(bias, slope_scale, clamp);
         Ok(true)
     })
 }
@@ -2737,7 +3363,7 @@ pub extern "C" fn nmb_render_set_depth_bias(encoder: *mut NmbEncoder, bias: f32,
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_set_line_width(encoder: *mut NmbEncoder, width: f32) -> bool {
     guard(false, || {
-        render(encoder)?.set_line_width(width).map_err(e("line width"))?;
+        render(encoder)?.set_line_width(width);
         Ok(true)
     })
 }
@@ -2747,6 +3373,49 @@ pub extern "C" fn nmb_render_set_visibility_mode(encoder: *mut NmbEncoder, mode:
     guard(false, || {
         let mode = VisibilityResultMode::from_raw(mode).map_err(e("visibility result mode"))?;
         render(encoder)?.set_visibility_result_mode(mode, offset).map_err(e("visibility result mode"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_clip_mode(encoder: *mut NmbEncoder, mode: u64) -> bool {
+    guard(false, || {
+        render(encoder)?
+            .set_depth_clip_mode(raw::<DepthClipMode>(mode, "depth clip mode")?)
+            .map_err(e("depth clip mode"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_color_store_action(encoder: *mut NmbEncoder, action: u64, index: u32) -> bool {
+    guard(false, || {
+        let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+        render(encoder)?
+            .set_color_store_action(action, index as usize)
+            .map_err(e("color store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
+    guard(false, || {
+        let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+        render(encoder)?
+            .set_depth_store_action(action)
+            .map_err(e("depth store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_stencil_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
+    guard(false, || {
+        let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+        render(encoder)?
+            .set_stencil_store_action(action)
+            .map_err(e("stencil store action"))?;
         Ok(true)
     })
 }
@@ -2780,8 +3449,40 @@ pub extern "C" fn nmb_render_draw_indexed(encoder: *mut NmbEncoder, primitive: u
                                           offset: u64, instances: u32, base_vertex: i32, base_instance: u32) -> bool {
     guard(false, || {
         render(encoder)?.draw_indexed_primitives(raw::<PrimitiveType>(primitive, "primitive")?, count,
-                                                 raw::<IndexType>(index_type, "index type")?, &get(indices)?.0, offset, instances,
+                                                 metal2vulkan_runtime::IndexBuffer { index_type: raw::<IndexType>(index_type, "index type")?, buffer: &*get(indices)?.0.live()?, offset }, instances,
                                                  base_vertex, base_instance).map_err(e("indexed draw"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_draw_indirect(encoder: *mut NmbEncoder, primitive: u64, indirect: *mut NmbBuffer, indirect_offset: u64)
+                                           -> bool {
+    guard(false, || {
+        render(encoder)?.draw_primitives_indirect(raw::<PrimitiveType>(primitive, "primitive")?,
+                                                  &*get(indirect)?.0.live()?, indirect_offset)
+            .map_err(e("indirect draw"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nmb_render_draw_indexed_indirect(encoder: *mut NmbEncoder, primitive: u64, index_type: u64, indices: *mut NmbBuffer,
+                                                   index_offset: u64, indirect: *mut NmbBuffer, indirect_offset: u64) -> bool {
+    guard(false, || {
+        let idx = get(indices)?.0.live()?;
+        let ind = get(indirect)?.0.live()?;
+        render(encoder)?.draw_indexed_primitives_indirect(
+            raw::<PrimitiveType>(primitive, "primitive")?,
+            metal2vulkan_runtime::IndexBuffer {
+                index_type: raw::<IndexType>(index_type, "index type")?,
+                buffer: &*idx,
+                offset: index_offset,
+            },
+            &*ind,
+            indirect_offset,
+        ).map_err(e("indexed indirect draw"))?;
         Ok(true)
     })
 }
@@ -2791,8 +3492,8 @@ pub extern "C" fn nmb_render_draw_indexed(encoder: *mut NmbEncoder, primitive: u
 pub extern "C" fn nmb_render_set_tessellation_factor_buffer(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, offset: u64, instance_stride: u64)
                                                             -> bool {
     guard(false, || {
-        let buffer = if buffer.is_null() { None } else { Some(&get(buffer)?.0) };
-        render(encoder)?.set_tessellation_factor_buffer(buffer, offset, instance_stride).map_err(e("tessellation factor buffer"))?;
+        let buffer = optional_buffer(buffer)?;
+        render(encoder)?.set_tessellation_factor_buffer(buffer.as_deref().map(|buffer| &**buffer), offset, instance_stride).map_err(e("tessellation factor buffer"))?;
         Ok(true)
     })
 }
@@ -2800,13 +3501,13 @@ pub extern "C" fn nmb_render_set_tessellation_factor_buffer(encoder: *mut NmbEnc
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_set_tessellation_factor_scale(encoder: *mut NmbEncoder, scale: f32) -> bool {
     guard(false, || {
-        render(encoder)?.set_tessellation_factor_scale(scale);
-        Ok(true)
+        render(encoder)?;
+        Err(format!("upstream runtime does not implement tessellation factor scale ({scale})"))
     })
 }
 
-fn optional_buffer<'a>(buffer: *mut NmbBuffer) -> Result<Option<&'a Buffer>, String> {
-    if buffer.is_null() { Ok(None) } else { Ok(Some(&get(buffer)?.0)) }
+fn optional_buffer<'a>(buffer: *mut NmbBuffer) -> Result<Option<crate::purge::Live<'a, Buffer>>, String> {
+    if buffer.is_null() { Ok(None) } else { get(buffer)?.0.live().map(Some) }
 }
 
 /// The four patch draws: `indirect` null takes `patch_start`, `patch_count`, `instances` and `base_instance`, otherwise reads them from
@@ -2815,18 +3516,18 @@ fn optional_buffer<'a>(buffer: *mut NmbBuffer) -> Result<Option<&'a Buffer>, Str
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nmb_render_draw_patches(encoder: *mut NmbEncoder, control_points: u32, patch_start: u32, patch_count: u32,
                                           patch_index: *mut NmbBuffer, patch_index_offset: u64, control_point_index: *mut NmbBuffer,
-                                          control_point_index_offset: u64, instances: u32, base_instance: u32, indirect: *mut NmbBuffer,
+                                          _control_point_index_offset: u64, instances: u32, base_instance: u32, indirect: *mut NmbBuffer,
                                           indirect_offset: u64) -> bool {
     guard(false, || {
         let r = render(encoder)?;
-        let patch_index = optional_buffer(patch_index)?;
-        let result = match (optional_buffer(control_point_index)?, optional_buffer(indirect)?) {
-            (None, None) => r.draw_patches(control_points, patch_start, patch_count, patch_index, patch_index_offset, instances, base_instance),
-            (None, Some(indirect)) => r.draw_patches_indirect(control_points, patch_index, patch_index_offset, indirect, indirect_offset),
-            (Some(points), None) => r.draw_indexed_patches(control_points, patch_start, patch_count, patch_index, patch_index_offset, points,
-                                                           control_point_index_offset, instances, base_instance),
-            (Some(points), Some(indirect)) => r.draw_indexed_patches_indirect(control_points, patch_index, patch_index_offset, points,
-                                                                              control_point_index_offset, indirect, indirect_offset),
+        let (patch_index, points, indirect) = (optional_buffer(patch_index)?, optional_buffer(control_point_index)?, optional_buffer(indirect)?);
+        if points.is_some() {
+            return Err("upstream runtime does not implement indexed control-point patch draws".into());
+        }
+        let patch_index = patch_index.as_deref().map(|buffer| (&**buffer, patch_index_offset));
+        let result = match indirect.as_deref() {
+            None => r.draw_patches(control_points, patch_start, patch_count, patch_index, instances, base_instance),
+            Some(indirect) => r.draw_patches_indirect(control_points, patch_index, indirect, indirect_offset),
         };
         result.map_err(e("patch draw"))?;
         Ok(true)
@@ -2837,7 +3538,7 @@ pub extern "C" fn nmb_render_draw_patches(encoder: *mut NmbEncoder, control_poin
 pub extern "C" fn nmb_blit_copy_buffer(encoder: *mut NmbEncoder, source: *mut NmbBuffer, source_offset: u64, destination: *mut NmbBuffer,
                                        destination_offset: u64, size: u64) -> bool {
     guard(false, || {
-        blit(encoder)?.copy_from_buffer_to_buffer(&get(source)?.0, source_offset, &get(destination)?.0, destination_offset, size)
+        blit(encoder)?.copy_from_buffer_to_buffer(&*get(source)?.0.live()?, source_offset, &*get(destination)?.0.live()?, destination_offset, size)
             .map_err(e("buffer copy"))?;
         Ok(true)
     })
@@ -2846,19 +3547,17 @@ pub extern "C" fn nmb_blit_copy_buffer(encoder: *mut NmbEncoder, source: *mut Nm
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_blit_fill_buffer(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, start: u64, end: u64, value: u8) -> bool {
     guard(false, || {
-        blit(encoder)?.fill_buffer(&get(buffer)?.0, start..end, value).map_err(e("fill"))?;
+        blit(encoder)?.fill_buffer(&*get(buffer)?.0.live()?, start..end, value).map_err(e("fill"))?;
         Ok(true)
     })
 }
 
-fn origin(v: *const u64) -> Result<Origin, String> {
-    let v = triple(v)?;
-    Ok(Origin::new(v[0], v[1], v[2]))
+fn origin(v: *const u64) -> Result<[u32; 3], String> {
+    triple(v)
 }
 
-fn size(v: *const u64) -> Result<Size, String> {
-    let v = triple(v)?;
-    Ok(Size::new(v[0], v[1], v[2]))
+fn size(v: *const u64) -> Result<[u32; 3], String> {
+    triple(v)
 }
 
 #[unsafe(no_mangle)]
@@ -2867,9 +3566,40 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
                                         source_origin: *const u64, extent: *const u64, destination: *mut NmbTexture,
                                         destination_slice: u64, destination_level: u64, destination_origin: *const u64) -> bool {
     guard(false, || {
-        blit(encoder)?.copy_from_texture_to_texture(&get(source)?.0, source_slice, source_level, origin(source_origin)?, size(extent)?,
-                                                    &get(destination)?.0, destination_slice, destination_level,
-                                                    origin(destination_origin)?).map_err(e("texture copy"))?;
+        let use_tag = get(encoder)?.command_buffer_id;
+        let src = get(source)?.0.live()?;
+        src.refresh_ycbcr_for_use(use_tag)?;
+        let dst = get(destination)?.0.live()?;
+        blit(encoder)?.copy_from_texture(&*src,
+            metal2vulkan_runtime::TexturePlace { slice: narrow(source_slice)?, level: narrow(source_level)?, origin: origin(source_origin)? },
+            size(extent)?, &*dst,
+            metal2vulkan_runtime::TexturePlace { slice: narrow(destination_slice)?, level: narrow(destination_level)?, origin: origin(destination_origin)? })
+            .map_err(e("texture copy"))?;
+        Ok(true)
+    })
+}
+
+fn blit_option(options: u64) -> Result<BlitOption, String> {
+    match options {
+        0 => Ok(BlitOption::None),
+        1 => Ok(BlitOption::DepthFromDepthStencil),
+        2 => Ok(BlitOption::StencilFromDepthStencil),
+        _ => Err(format!("unsupported blit option {options:#x}")),
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nmb_blit_buffer_to_texture_options(encoder: *mut NmbEncoder, source: *mut NmbBuffer, offset: u64, bytes_per_row: u64,
+                                                     bytes_per_image: u64, extent: *const u64, destination: *mut NmbTexture, slice: u64,
+                                                     level: u64, destination_origin: *const u64, options: u64) -> bool {
+    guard(false, || {
+        let option = blit_option(options)?;
+        blit(encoder)?.copy_from_buffer_with_options(&*get(source)?.0.live()?,
+            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*get(destination)?.0.live()?,
+            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? },
+            option)
+            .map_err(e("buffer to texture"))?;
         Ok(true)
     })
 }
@@ -2879,10 +3609,24 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
 pub extern "C" fn nmb_blit_buffer_to_texture(encoder: *mut NmbEncoder, source: *mut NmbBuffer, offset: u64, bytes_per_row: u64,
                                              bytes_per_image: u64, extent: *const u64, destination: *mut NmbTexture, slice: u64,
                                              level: u64, destination_origin: *const u64) -> bool {
+    nmb_blit_buffer_to_texture_options(encoder, source, offset, bytes_per_row, bytes_per_image, extent, destination, slice, level, destination_origin, 0)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nmb_blit_texture_to_buffer_options(encoder: *mut NmbEncoder, source: *mut NmbTexture, slice: u64, level: u64,
+                                                     source_origin: *const u64, extent: *const u64, destination: *mut NmbBuffer, offset: u64,
+                                                     bytes_per_row: u64, bytes_per_image: u64, options: u64) -> bool {
     guard(false, || {
-        blit(encoder)?.copy_from_buffer_to_texture(&get(source)?.0, offset, bytes_per_row, bytes_per_image, size(extent)?,
-                                                   &get(destination)?.0, slice, level, origin(destination_origin)?, BlitOption::None)
-            .map_err(e("buffer to texture"))?;
+        let option = blit_option(options)?;
+        let use_tag = get(encoder)?.command_buffer_id;
+        let src = get(source)?.0.live()?;
+        src.refresh_ycbcr_for_use(use_tag)?;
+        blit(encoder)?.copy_from_texture_to_buffer_with_options(&*src,
+            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
+            size(extent)?, &*get(destination)?.0.live()?, metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image },
+            option)
+            .map_err(e("texture to buffer"))?;
         Ok(true)
     })
 }
@@ -2892,18 +3636,13 @@ pub extern "C" fn nmb_blit_buffer_to_texture(encoder: *mut NmbEncoder, source: *
 pub extern "C" fn nmb_blit_texture_to_buffer(encoder: *mut NmbEncoder, source: *mut NmbTexture, slice: u64, level: u64,
                                              source_origin: *const u64, extent: *const u64, destination: *mut NmbBuffer, offset: u64,
                                              bytes_per_row: u64, bytes_per_image: u64) -> bool {
-    guard(false, || {
-        blit(encoder)?.copy_from_texture_to_buffer(&get(source)?.0, slice, level, origin(source_origin)?, size(extent)?,
-                                                   &get(destination)?.0, offset, bytes_per_row, bytes_per_image, BlitOption::None)
-            .map_err(e("texture to buffer"))?;
-        Ok(true)
-    })
+    nmb_blit_texture_to_buffer_options(encoder, source, slice, level, source_origin, extent, destination, offset, bytes_per_row, bytes_per_image, 0)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_blit_generate_mipmaps(encoder: *mut NmbEncoder, texture: *mut NmbTexture) -> bool {
     guard(false, || {
-        blit(encoder)?.generate_mipmaps(&get(texture)?.0).map_err(e("mipmaps"))?;
+        blit(encoder)?.generate_mipmaps(&*get(texture)?.0.live()?).map_err(e("mipmaps"))?;
         Ok(true)
     })
 }
@@ -2912,7 +3651,7 @@ pub extern "C" fn nmb_blit_generate_mipmaps(encoder: *mut NmbEncoder, texture: *
 pub extern "C" fn nmb_texture_new_view_swizzle(texture: *mut NmbTexture, format: u64, kind: u64, levels: *const u64, slices: *const u64,
                                                swizzle: u64) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
-        let t = &get(texture)?.0;
+        let (tie, t) = (get(texture)?.0.tie(), get(texture)?.0.live()?);
         if levels.is_null() || slices.is_null() {
             return Err("null levels or slices".into());
         }
@@ -2922,34 +3661,34 @@ pub extern "C" fn nmb_texture_new_view_swizzle(texture: *mut NmbTexture, format:
         let channels = swizzle_of(swizzle)?.unwrap_or(TextureSwizzleChannels::DEFAULT);
         let view = t.new_texture_view_with_swizzle(raw::<PixelFormat>(format, "pixel format")?, raw::<TextureType>(kind, "texture type")?,
                                                    ranges.0, ranges.1, channels);
-        Ok(boxed(NmbTexture(view.map_err(e("texture view"))?)))
+        Ok(boxed(NmbTexture(Resource::tied(view.map_err(e("texture view"))?, tie))))
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_make_aliasable(texture: *const NmbTexture) -> bool {
     guard(false, || {
-        get(texture)?.0.make_aliasable().map_err(e("make aliasable"))?;
+        get(texture)?.0.live()?.make_aliasable().map_err(e("make aliasable"))?;
         Ok(true)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_is_aliasable(texture: *const NmbTexture) -> bool {
-    guard(false, || Ok(get(texture)?.0.is_aliasable()))
+    guard(false, || Ok(get(texture)?.0.live()?.is_aliasable()))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_make_aliasable(buffer: *const NmbBuffer) -> bool {
     guard(false, || {
-        get(buffer)?.0.make_aliasable().map_err(e("make aliasable"))?;
+        get(buffer)?.0.live()?.make_aliasable().map_err(e("make aliasable"))?;
         Ok(true)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_is_aliasable(buffer: *const NmbBuffer) -> bool {
-    guard(false, || Ok(get(buffer)?.0.is_aliasable()))
+    guard(false, || Ok(get(buffer)?.0.live()?.is_aliasable()))
 }
 
 #[unsafe(no_mangle)]
@@ -2992,8 +3731,11 @@ pub extern "C" fn nmb_render_set_viewports(encoder: *mut NmbEncoder, values: *co
     guard(false, || {
         if count == 0 || count > 16 || values.is_null() { return Err("invalid viewport array".into()); }
         let v = unsafe { std::slice::from_raw_parts(values, count * 6) };
-        let viewports: Vec<_> = v.chunks_exact(6).map(|v| Viewport { origin_x:v[0], origin_y:v[1], width:v[2], height:v[3], znear:v[4], zfar:v[5] }).collect();
-        render(encoder)?.set_viewports(&viewports).map_err(e("viewports"))?;
+        let mut viewports = [Viewport { origin_x: 0.0, origin_y: 0.0, width: 0.0, height: 0.0, znear: 0.0, zfar: 1.0 }; 16];
+        for (dst, chunk) in viewports[..count].iter_mut().zip(v.chunks_exact(6)) {
+            *dst = Viewport { origin_x: chunk[0], origin_y: chunk[1], width: chunk[2], height: chunk[3], znear: chunk[4], zfar: chunk[5] };
+        }
+        render(encoder)?.set_viewports(&viewports[..count]).map_err(e("viewports"))?;
         Ok(true)
     })
 }
@@ -3002,22 +3744,26 @@ pub extern "C" fn nmb_render_set_scissors(encoder: *mut NmbEncoder, values: *con
     guard(false, || {
         if count == 0 || count > 16 || values.is_null() { return Err("invalid scissor array".into()); }
         let v = unsafe { std::slice::from_raw_parts(values, count * 4) };
-        let rects: Vec<_> = v.chunks_exact(4).map(|v| ScissorRect::new(v[0],v[1],v[2],v[3])).collect();
-        render(encoder)?.set_scissor_rects(&rects).map_err(e("scissor rectangles"))?;
+        let mut rects = [ScissorRect { x: 0, y: 0, width: 0, height: 0 }; 16];
+        for (dst, chunk) in rects[..count].iter_mut().zip(v.chunks_exact(4)) {
+            *dst = scissor(chunk)?;
+        }
+        render(encoder)?.set_scissor_rects(&rects[..count]).map_err(e("scissor rectangles"))?;
         Ok(true)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_allocated_size(texture: *const NmbTexture) -> u64 {
-    guard(0, || Ok(get(texture)?.0.backing_allocation_size()))
+    guard(0, || Ok(get(texture)?.0.bytes()))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_current_allocated_size(device: *const NmbDevice) -> u64 {
     guard(0, || {
-        let w = get(device)?.0.work_counts();
-        Ok(w.pooled_memory_bytes_live.saturating_add(w.empty_memory_bytes_live)
-            .saturating_add(w.dedicated_memory_bytes_live).saturating_add(w.imported_memory_bytes_live))
+        let g = get(device)?.0.counters().gauges();
+        Ok(g.shared_allocation_bytes.saturating_add(g.private_allocation_bytes)
+            .saturating_add(g.texture_own_bytes).saturating_add(g.import_bytes)
+            .saturating_add(g.export_bytes).saturating_add(g.surface_import_bytes))
     })
 }
 
@@ -3038,16 +3784,415 @@ pub unsafe extern "C" fn nmb_function_set_specialized_name(function: *mut NmbFun
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_queue_new_with_max_command_buffer_count(device: *mut NmbDevice, count: usize) -> *mut NmbQueue {
     guard(std::ptr::null_mut(), || {
-        let queue = get(device)?.0.new_command_queue_with_max_command_buffer_count(count).map_err(e("command queue"))?;
+        let count = u32::try_from(count).map_err(e("command queue limit"))?;
+        let queue = get(device)?.0.new_command_queue(count).map_err(e("command queue"))?;
         Ok(Box::into_raw(Box::new(NmbQueue(queue))))
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_diagnostic_id(buffer: *const NmbCommandBuffer) -> u64 {
-    guard(0, || Ok(get(buffer)?.0.diagnostic_id()))
+    guard(0, || Ok(get(buffer)?.2))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_gpu_diagnostic_hook(hook: extern "C" fn(u32,u64,u64,u64)) {
-    metal2vulkan_runtime::stage_trace::set_diagnostic_hook(hook);
+    crate::trace::set_diagnostic_hook(hook);
+}
+
+fn scissor(r: &[u64]) -> Result<ScissorRect, String> {
+    Ok(ScissorRect { x: r[0], y: r[1], width: r[2], height: r[3] })
+}
+trait MetalRaw: Sized { fn from_raw(raw: u64) -> Result<Self, String>; }
+macro_rules! metal_raw {
+    ($type:ty, {$($value:literal => $variant:ident),* $(,)?}) => {
+        impl MetalRaw for $type {
+            fn from_raw(raw: u64) -> Result<Self, String> {
+                match raw { $($value => Ok(Self::$variant),)* _ => Err(format!("invalid {} value {raw}", stringify!($type))) }
+            }
+        }
+    };
+}
+metal_raw!(LoadAction, {0 => DontCare, 1 => Load, 2 => Clear});
+metal_raw!(StoreAction, {0 => DontCare, 1 => Store, 2 => MultisampleResolve, 3 => StoreAndMultisampleResolve, 4 => Unknown, 5 => CustomSampleDepthStore});
+metal_raw!(MultisampleDepthResolveFilter, {0 => Sample0, 1 => Min, 2 => Max});
+metal_raw!(MultisampleStencilResolveFilter, {0 => Sample0, 1 => DepthResolvedSample});
+metal_raw!(VisibilityResultMode, {0 => Disabled, 1 => Boolean, 2 => Counting});
+
+/// Version 2 followed by upstream cumulative counters, in the exact order declared in the header.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_runtime_metrics(device: *const NmbDevice, out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() { return Err("null runtime metrics output".into()); }
+        if std::env::var_os("SHENG_DIAG").is_none_or(|value| value != "1") { return Ok(false); }
+        let m = get(device)?.0.counters().metrics();
+        let values = [2, m.submissions, m.submit_infos, m.submit_call_nanos, m.submit_call_max_nanos,
+            m.queue_lock_wait_nanos, m.passes, m.barriers, m.bytes_copied, m.bytes_zeroed,
+            m.pipelines_created, m.pipeline_creation_nanos, m.translations, m.translations_loaded,
+            m.cache_bytes_written, m.cache_writes_dropped, m.over_copies_imported, m.over_copy_bytes_imported,
+            m.allocations_freed, m.consumer_allocations, m.consumer_allocation_nanos,
+            m.texture_allocations.bytes, m.texture_block_allocations.bytes,
+            m.ring_block_allocations.bytes, m.staging_region_allocations.bytes, m.staging_buffer_allocations.bytes,
+            m.shared_take_allocations.bytes, m.private_take_allocations.bytes,
+            m.first_use_waits, m.first_use_wait_nanos, m.held_releases, m.held_release_bytes];
+        // SAFETY: the ABI names 32 writable words.
+        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len()); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_runtime_metrics_v3(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    nmb_device_phase1_report(device, out, capacity_u64.min(48), out_written)
+}
+
+// The first 48 words are v3. Words 48..96 retain every cause and direction from
+// the same observation, and word 96 counts encoders with unresolved accesses.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        // SAFETY: the caller supplies one writable count.
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty phase1 output".into());
+        }
+        let counters = get(device)?.0.counters();
+        let Some(obs) = counters.phase1_snapshot() else { return Ok(false); };
+        let m = counters.metrics();
+        let [rendering_interrupts, address_dispatches] = counters.phase1_runtime_extras();
+        let cause = |i: usize, column: usize| obs[4 * i + column];
+        let total = |column| (0..12).fold(0u64, |sum, i| sum.wrapping_add(cause(i, column)));
+        let imp_total = |i| cause(i, 1).wrapping_add(cause(i, 3));
+        let imp_other = (1..=5).fold(0u64, |sum, i| sum.wrapping_add(imp_total(i)));
+        let values: [u64; 48] = [
+            3,
+            0, // bound_dispatches (absent on UniXNU/metal2vulkan@87a869f7)
+            address_dispatches,
+            rendering_interrupts,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            m.barriers,
+            m.attachment_loop_reads,
+            m.unslotted_attachment_reads,
+            m.attachment_read_copies,
+            m.attachment_read_copy_bytes,
+            obs[48],
+            obs[49],
+            obs[50],
+            obs[51],
+            obs[52],
+            obs[53],
+            obs[54],
+            obs[55],
+            obs[57],
+            obs[58],
+            obs[59],
+            obs[60],
+            obs[61],
+            obs[62],
+            total(2),
+            total(3),
+            total(0),
+            total(1),
+            imp_total(0),
+            imp_total(6),
+            imp_total(7),
+            imp_total(8),
+            imp_total(9),
+            imp_total(10),
+            imp_total(11),
+            imp_other,
+            cause(0, 3),
+            cause(6, 3),
+            cause(7, 3),
+            cause(8, 3),
+            cause(9, 3),
+            cause(10, 3),
+            cause(11, 3),
+        ];
+        let mut report = [0_u64; 97];
+        report[..48].copy_from_slice(&values);
+        report[48..96].copy_from_slice(&obs[..48]);
+        report[96] = obs[56];
+        let n = (capacity_u64 as usize).min(report.len());
+        // SAFETY: out has capacity_u64 writable words and cannot alias this stack array.
+        unsafe { std::ptr::copy_nonoverlapping(report.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_pf_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty pf1 output".into());
+        }
+        let Some(pf) = get(device)?.0.counters().phase1_pf_snapshot() else { return Ok(false); };
+        let n = (capacity_u64 as usize).min(pf.len());
+        unsafe { std::ptr::copy_nonoverlapping(pf.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_pf_exec_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty pf_exec output".into());
+        }
+        let pf = get(device)?.0.counters().phase1_pf_exec_snapshot();
+        let n = (capacity_u64 as usize).min(pf.len());
+        unsafe { std::ptr::copy_nonoverlapping(pf.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_phase1_turnip_hooks(
+    device: *const NmbDevice,
+    set_pass_tag: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
+    set_submit_seq: Option<unsafe extern "C" fn(u64)>,
+) -> bool {
+    guard(false, || {
+        // SAFETY: host frontend passes symbols resolved from the loaded Turnip dylib.
+        unsafe { get(device)?.0.counters().set_phase1_turnip_hooks(set_pass_tag, set_submit_seq); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_turnip_store_dontcare_hook(
+    device: *const NmbDevice,
+    hook: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, bool, bool)>,
+) -> bool {
+    guard(false, || {
+        // SAFETY: host frontend passes symbol resolved from the loaded Turnip dylib.
+        unsafe { get(device)?.0.counters().set_turnip_store_dontcare_hook(hook); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_turnip_surface_gen_hook(
+    device: *const NmbDevice,
+    hook: Option<unsafe extern "C" fn(u64) -> u64>,
+) -> bool {
+    guard(false, || {
+        // SAFETY: host frontend passes symbol resolved from the loaded Turnip dylib.
+        unsafe { get(device)?.0.counters().set_turnip_surface_gen_hook(hook); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_m47_stats(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 < 6 {
+            return Ok(false);
+        }
+        let stats = get(device)?.0.counters().phase1_m47_stats();
+        unsafe {
+            std::ptr::copy_nonoverlapping(stats.as_ptr(), out, 6);
+            if !out_written.is_null() {
+                *out_written = 6;
+            }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_darwin_submit_manifest(
+    device: *const NmbDevice, enabled: bool,
+) -> bool {
+    guard(false, || {
+        get(device)?.0.counters().set_darwin_submit_manifest(enabled);
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_im_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty im1 output".into());
+        }
+        let Some(im) = get(device)?.0.counters().phase1_im_snapshot() else { return Ok(false); };
+        let n = (capacity_u64 as usize).min(im.len());
+        unsafe { std::ptr::copy_nonoverlapping(im.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_im_top16(
+    device: *const NmbDevice, out: *mut u64, max_entries: u32, out_entries: *mut u32,
+) -> bool {
+    if !out_entries.is_null() {
+        unsafe { *out_entries = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || max_entries == 0 {
+            return Err("null or empty im top16 output".into());
+        }
+        let entries = get(device)?.0.counters().phase1_im_top16();
+        let n = (max_entries as usize).min(entries.len());
+        for (i, row) in entries.iter().take(n).enumerate() {
+            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out.add(i * 16), 16); }
+        }
+        if !out_entries.is_null() {
+            unsafe { *out_entries = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_ic3_detail(
+    device: *const NmbDevice, out: *mut u64, max_entries: u32, out_entries: *mut u32,
+) -> bool {
+    if !out_entries.is_null() {
+        unsafe { *out_entries = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || max_entries == 0 {
+            return Err("null or empty ic3 detail output".into());
+        }
+        let entries = get(device)?.0.counters().phase1_ic3_detail();
+        let n = (max_entries as usize).min(entries.len());
+        for (i, row) in entries.iter().take(n).enumerate() {
+            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out.add(i * 18), 18); }
+        }
+        if !out_entries.is_null() {
+            unsafe { *out_entries = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_cpu_prof(
+    command_buffer: *const NmbCommandBuffer, out24: *mut u64,
+) -> bool {
+    guard(false, || {
+        if out24.is_null() {
+            return Err("null cpu_prof output".into());
+        }
+        let Some(words) = get(command_buffer)?.0.cpu_prof_snapshot() else {
+            return Ok(false);
+        };
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), out24, 24); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_set_obs5_context(
+    buffer: *const NmbCommandBuffer, scene_id: u32, frame_id: u32,
+) {
+    let _ = guard((), || {
+        get(buffer)?.0.set_obs5_context(scene_id, frame_id);
+        Ok(())
+    });
+}
+
+#[derive(Default)]
+struct PipelineOptions { flags: u64, binary_archives: Vec<BinaryArchive> }
+impl PipelineOptions {
+    fn check_compute(&self, device: &Device, descriptor: &ComputePipelineDescriptor) -> Result<(), String> {
+        if self.flags & 4 != 0 && !self.binary_archives.iter().any(|archive| archive.contains_compute(device, descriptor)) {
+            return Err("compute pipeline binary archive miss".into());
+        }
+        Ok(())
+    }
+    fn check_render(&self, device: &Device, descriptor: &RenderPipelineDescriptor) -> Result<(), String> {
+        if self.flags & 4 != 0 && !self.binary_archives.iter().any(|archive| archive.contains_render(device, descriptor)) {
+            return Err("render pipeline binary archive miss".into());
+        }
+        Ok(())
+    }
+}
+
+/// Keeps consumer leases independently of Objective-C handle lifetime until GPU retirement.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_keep(command: *const NmbCommandBuffer, resource: *const c_void, kind: u32) -> bool {
+    guard(false, || {
+        let owner: Owner = match kind {
+            0 => get(resource.cast::<NmbBuffer>())?.0.live()?.ownership.clone(),
+            1 => {
+                let tex = get(resource.cast::<NmbTexture>())?.0.live()?;
+                tex.refresh_ycbcr_for_use(get(command)?.2)?;
+                tex.ownership.clone()
+            },
+            2 => get(resource.cast::<NmbSampler>())?.1.clone(),
+            3 => get(resource.cast::<NmbComputePipeline>())?.0.ownership.clone(),
+            4 => get(resource.cast::<NmbRenderPipeline>())?.0.ownership.clone(),
+            5 => Arc::new((*get(resource.cast::<NmbHeap>())?.0.live()?).clone()),
+            _ => return Err("invalid consumer resource kind".into()),
+        };
+        get(command)?.3.lock().unwrap_or_else(|e| e.into_inner()).push(owner);
+        Ok(true)
+    })
+}
+
+#[cfg(test)]
+mod worker_start_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn worker_start() {
+        STARTED.fetch_add(1, Ordering::SeqCst);
+    }
+    #[test]
+    fn device_worker_callback_is_installed_before_open_returns() {
+        let root = std::env::temp_dir().join(format!("nmb-worker-start-{}", std::process::id()));
+        let cache = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
+        STARTED.store(0, Ordering::SeqCst);
+        let device = unsafe { nmb_device_open_with_worker_start(c"libvulkan.so.1".as_ptr(), cache.as_ptr(), Some(worker_start)) };
+        assert!(!device.is_null(), "{}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
+        assert_eq!(STARTED.load(Ordering::SeqCst), 4);
+        nmb_device_release(device);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
